@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Quyền cho cửa sổ chính và cửa sổ nhắc",
+  "windows": ["main", "nhac"],
+  "permissions": ["core:default", "dialog:default"]
+}

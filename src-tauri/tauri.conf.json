@@ -1,0 +1,54 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Soda - Sổ theo dõi thư bảo lãnh",
+  "mainBinaryName": "thongbaobaolanh",
+  "version": "1.0.0",
+  "identifier": "vn.sotheodoi.thubaolanh",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Soda - Sổ theo dõi thư bảo lãnh",
+        "width": 1400,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 560,
+        "center": true,
+        "visible": false
+      },
+      {
+        "label": "nhac",
+        "title": "Soda - Nhắc hạn thư bảo lãnh",
+        "width": 540,
+        "height": 480,
+        "center": true,
+        "visible": false,
+        "alwaysOnTop": true,
+        "minimizable": false,
+        "maximizable": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["Vietnamese"],
+        "installerHooks": "hooks.nsh",
+        "template": "installer.nsi"
+      }
+    }
+  }
+}

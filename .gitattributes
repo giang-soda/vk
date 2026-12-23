@@ -1,0 +1,2 @@
+# Mọi file chữ dùng LF, không phụ thuộc core.autocrlf của từng máy.
+* text=auto eol=lf
