@@ -1,6 +1,6 @@
 [package]
 name = "thongbaobaolanh"
-version = "1.0.0"
+version = "1.0.1"
 description = "Sổ theo dõi và nhắc hạn thư bảo lãnh"
 edition = "2021"
 
@@ -21,7 +21,8 @@ calamine = { version = "0.30", features = ["dates"] }
 rust_xlsxwriter = "0.90"
 unicode-normalization = "0.1"
 winreg = "0.55"
-windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
+const_format = "0.2"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 # Không sinh debug info để tiết kiệm ổ đĩa.
 [profile.dev]

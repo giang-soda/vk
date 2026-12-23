@@ -1,5 +1,6 @@
 //! Nhập / xuất Excel theo mẫu "SỔ THEO DÕI THƯ BẢO LÃNH".
 
+use crate::danh_muc::{self, DanhMuc};
 use crate::db::{doc_ngay, loi, BaoLanh, KetQua, Nhac};
 use calamine::{open_workbook_auto, Data, DataType, Reader};
 use chrono::{Datelike, NaiveDate};
@@ -17,6 +18,8 @@ pub struct KetQuaDoc {
     pub moi: Vec<BaoLanh>,
     pub trung: Vec<String>,
     pub loi: Vec<String>,
+    /// Giá trị sẽ được thêm vào danh mục khi nhập, dạng "Loại bảo lãnh: BL dự thầu".
+    pub gia_tri_moi: Vec<String>,
 }
 
 /// Bỏ dấu, viết thường, gộp khoảng trắng để so tiêu đề cột.
@@ -126,7 +129,7 @@ fn ty_le(d: &Data) -> KetQua<f64> {
 /// Khóa nhận biết trùng: số thư bảo lãnh, nếu trống thì ghép các thông tin chính.
 fn khoa_trung(b: &BaoLanh) -> String {
     if b.so_thu.is_empty() {
-        rut_gon(&format!("{}|{}|{}|{}|{}", b.so_hd, b.khach_hang, b.du_an, b.loai_bao_lanh, b.ngay_het_han))
+        rut_gon(&format!("{}|{}|{}|{}|{}", b.so_hd, b.khach_hang, b.du_an, danh_muc::ten_da_chon(b, danh_muc::LOAI_BAO_LANH), b.ngay_het_han))
     } else {
         rut_gon(&b.so_thu).replace(' ', "")
     }
@@ -147,7 +150,7 @@ fn doan_dmy<'a>(o: impl Iterator<Item = &'a Data>, mac_dinh: bool) -> bool {
     if co_dmy != co_mdy { co_dmy } else { mac_dinh }
 }
 
-pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str) -> KetQua<KetQuaDoc> {
+pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str, dm: &[DanhMuc]) -> KetQua<KetQuaDoc> {
     let mut wb = open_workbook_auto(duong_dan).map_err(|e| format!("Không mở được file Excel: {e}"))?;
     for ten in wb.sheet_names() {
         let Ok(vung) = wb.worksheet_range(&ten) else { continue };
@@ -175,7 +178,7 @@ pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str) -> KetQua<KetQua
             vung.rows().skip(bat_dau).flat_map(|r| cot_ngay.iter().filter_map(move |j| r.get(*j))),
             dinh_dang != "mdy",
         );
-        let mut kq = KetQuaDoc { moi: vec![], trung: vec![], loi: vec![] };
+        let mut kq = KetQuaDoc { moi: vec![], trung: vec![], loi: vec![], gia_tri_moi: vec![] };
         let mut khoa: HashSet<String> = da_co.iter().map(khoa_trung).collect();
         for (i, r) in vung.rows().enumerate().skip(bat_dau) {
             let o = |k: &str| cot.get(k).and_then(|j| r.get(*j)).unwrap_or(&Data::Empty);
@@ -185,11 +188,10 @@ pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str) -> KetQua<KetQua
             }
             let so_dong = dong_dau + i + 1;
             let b = (|| -> KetQua<BaoLanh> {
-                let b = BaoLanh {
+                let mut b = BaoLanh {
                     so_hd: chuoi(o("so_hd")),
                     khach_hang: chuoi(o("khach_hang")),
                     du_an: chuoi(o("du_an")),
-                    loai_bao_lanh: chuoi(o("loai")),
                     ngan_hang: chuoi(o("ngan_hang")),
                     so_thu: chuoi(o("so_thu")),
                     ngay_phat_hanh: ngay(o("phat_hanh"), dmy)?,
@@ -220,6 +222,7 @@ pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str) -> KetQua<KetQua
                     crate::mail::kiem_tra_email(e)?;
                 }
                 crate::db::kiem_tra_ghi_chu(&b.ghi_chu)?;
+                danh_muc::khop_excel(dm, danh_muc::LOAI_BAO_LANH, &chuoi(o("loai")), &mut b)?;
                 Ok(b)
             })();
             match b {
@@ -230,6 +233,10 @@ pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str) -> KetQua<KetQua
                 Ok(b) => kq.moi.push(b),
             }
         }
+        kq.gia_tri_moi = danh_muc::gia_tri_moi(&kq.moi)
+            .into_iter()
+            .map(|(k, v)| format!("{}: {v}", danh_muc::ten_danh_muc(&k)))
+            .collect();
         return Ok(kq);
     }
     Err("Không tìm thấy dòng tiêu đề có cột \"Số HĐ\" và \"Ngày hết hạn\" trong file".into())
@@ -300,7 +307,8 @@ fn ghi_trang(ws: &mut Worksheet, ds: &[BaoLanh], dinh_dang: &str) -> Result<(), 
     for (i, b) in ds.iter().enumerate() {
         let r = i as u32 + 6;
         ws.write_with_format(r, 0, i as u32 + 1, &o)?;
-        let chuoi = [&b.so_hd, &b.khach_hang, &b.du_an, &b.loai_bao_lanh, &b.ngan_hang, &b.so_thu];
+        let loai = danh_muc::ten_da_chon(b, danh_muc::LOAI_BAO_LANH);
+        let chuoi = [&b.so_hd, &b.khach_hang, &b.du_an, &loai, &b.ngan_hang, &b.so_thu];
         for (j, s) in chuoi.iter().enumerate() {
             ws.write_with_format(r, j as u16 + 1, s.as_str(), &o)?;
         }
@@ -339,7 +347,7 @@ mod tests {
             so_hd: "2309/2026/250810/REICH-PHGVN".into(),
             khach_hang: "REICH".into(),
             du_an: "Masterise".into(),
-            loai_bao_lanh: "BL tạm ứng".into(),
+            danh_muc: [(danh_muc::LOAI_BAO_LANH.to_string(), vec![danh_muc::DaChon { id: 1, ten: "BL tạm ứng".into() }])].into(),
             ngan_hang: "Techcombank".into(),
             so_thu: "MD2627831144".into(),
             ngay_phat_hanh: Some("2026-10-05".into()),
@@ -359,7 +367,10 @@ mod tests {
         let f = std::env::temp_dir().join(format!("tbl_test_{}.xlsx", std::process::id()));
         let p = f.to_str().unwrap();
         xuat(p, &[b.clone(), b2.clone()], "dmy").unwrap();
-        let k = doc(p, &[], "dmy").unwrap();
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::khoi_tao(&c).unwrap();
+        let dm = danh_muc::tat_ca(&c, false).unwrap();
+        let k = doc(p, &[], "dmy", &dm).unwrap();
         let mut muon = vec![b.clone(), b2];
         for m in &mut muon {
             m.ngay_nhac_gia_han = None;
@@ -370,7 +381,7 @@ mod tests {
         }
         assert!(k.loi.is_empty(), "{:?}", k.loi);
         assert_eq!(format!("{:?}", k.moi), format!("{muon:?}"));
-        assert_eq!(doc(p, &[b], "dmy").unwrap().trung.len(), 1);
+        assert_eq!(doc(p, &[b], "dmy", &[]).unwrap().trung.len(), 1);
         std::fs::remove_file(f).unwrap();
     }
 
@@ -388,7 +399,7 @@ mod tests {
         }
         let f = std::env::temp_dir().join(format!("tbl_ghi_chu_{}.xlsx", std::process::id()));
         wb.save(&f).unwrap();
-        let k = doc(f.to_str().unwrap(), &[], "dmy").unwrap();
+        let k = doc(f.to_str().unwrap(), &[], "dmy", &[]).unwrap();
         std::fs::remove_file(f).unwrap();
         assert_eq!((k.moi.len(), k.moi[0].so_hd.as_str()), (1, "HD1"));
         assert!(k.loi.len() == 1 && k.loi[0].starts_with("Dòng 3:"), "{:?}", k.loi);

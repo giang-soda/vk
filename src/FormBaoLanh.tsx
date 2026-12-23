@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { type BaoLanh, type Nhac, goi, hienSo, hienTyLe, homNay, isoGio, kyQuy, lichMacDinh, ngayChu, nhacMoi } from "./api";
-import { HopThoai, LOI_FORM, OEmail, OGio, ONgay, Truong, toiOSai } from "./chung";
+import { type BaoLanh, type DanhMuc, type Nhac, canhBaoHan, doiLichTheoHan, goi, hienSo, hienTyLe, homNay, isoGio, kyQuy, lichMacDinh, ngayChu, nhacMoi } from "./api";
+import { HopThoai, LOI_FORM, ODanhMuc, OEmail, OGio, ONgay, Truong, toiOSai } from "./chung";
 
 export const banGhiMoi = (): BaoLanh => ({
-  id: 0, so_hd: "", khach_hang: "", du_an: "", loai_bao_lanh: "", ngan_hang: "", so_thu: "",
+  id: 0, so_hd: "", khach_hang: "", du_an: "", danh_muc: {}, ngan_hang: "", so_thu: "",
   ngay_phat_hanh: null, gia_tri: 0, ty_le_ky_quy: 0, ngay_het_han: "", can_gia_han: false,
   ngay_nhac_gia_han: null, ghi_chu: "", emails: [], nhac: [], xoa_luc: null,
 });
@@ -15,25 +15,32 @@ const TT_DIALOG: Record<string, string> = {
   cho: "chờ hiện", dang_hien: "đang hiện", nhac_lai: "hẹn nhắc lại", da_xem: "đã xem", gop: "gộp vào lần sau", bo_qua: "bỏ qua",
 };
 
-function trangThai(n: Nhac) {
-  if (n.id && n.mail_tt === "bo_qua") return "Đã qua khi lưu, không nhắc";
-  if (n.id && !(n.mail_tt === "cho" && n.dialog_tt === "cho"))
-    return `Mail: ${TT_MAIL[n.mail_tt]} · Thông báo: ${TT_DIALOG[n.dialog_tt]}`;
+/** Thư đã xóa thì không gửi hay hiện tiếp nữa. */
+const TT_MAIL_XOA: Record<string, string> = { ...TT_MAIL, cho: "chưa gửi", loi: "gửi lỗi" };
+const TT_DIALOG_XOA: Record<string, string> = { ...TT_DIALOG, cho: "chưa hiện", dang_hien: "đã hiện", nhac_lai: "đã hiện" };
+
+/** Lịch của thư đã xóa được cất riêng nên không còn id. */
+function trangThai(n: Nhac, daXoa: boolean) {
+  const daLuu = n.id || daXoa;
+  if (daLuu && n.mail_tt === "bo_qua") return "Đã qua khi lưu, không nhắc";
+  if (daLuu && !(n.mail_tt === "cho" && n.dialog_tt === "cho"))
+    return `Mail: ${(daXoa ? TT_MAIL_XOA : TT_MAIL)[n.mail_tt]} · Thông báo: ${(daXoa ? TT_DIALOG_XOA : TT_DIALOG)[n.dialog_tt]}`;
+  if (daXoa) return "Ngừng nhắc vì thư đã xóa";
   return n.thoi_diem <= isoGio(new Date()) && !n.id ? "Đã qua, sẽ không nhắc" : "Chờ đến giờ";
 }
 
 const duGio = (n: Nhac) => /^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(n.thoi_diem);
 /** Khớp với GHI_CHU_TOI_DA trong db.rs. */
 const GHI_CHU_TOI_DA = 1000;
-const giongMacDinh = (ds: Nhac[], hetHan: string) =>
-  ds.map((n) => n.thoi_diem).sort().join() === lichMacDinh(hetHan).map((n) => n.thoi_diem).join();
 
 /** Mỗi dòng lịch có khóa riêng để bỏ một dòng không làm lẫn ô nhập của dòng khác. */
 type Dong = Nhac & { khoa: number };
 let soKhoa = 0;
 const dong = (n: Nhac): Dong => ({ ...n, khoa: ++soKhoa });
 
+/** Thêm và sửa. Thư đã xóa (có `xoa_luc`) thì chỉ xem. */
 export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong: () => void }) {
+  const chiXem = p.banDau.xoa_luc !== null;
   const [b, setB] = useState(p.banDau);
   const [lich, setLich] = useState(() => p.banDau.nhac.map(dong));
   const [lichGoc, setLichGoc] = useState(p.banDau.ngay_het_han);
@@ -46,9 +53,11 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
   const [loiLuu, setLoiLuu] = useState("");
   const [hoiKhongLich, setHoiKhongLich] = useState(false);
   const [dangLuu, setDangLuu] = useState(false);
+  const [danhMuc, setDanhMuc] = useState<DanhMuc[]>([]);
   const [goiY, setGoiY] = useState<Record<string, string[]>>({});
   useEffect(() => {
     goi<typeof goiY>("goi_y").then(setGoiY, () => {});
+    goi<DanhMuc[]>("ds_danh_muc", { dem: false }).then(setDanhMuc, (e) => setLoiLuu(`Không đọc được danh mục: ${e}`));
   }, []);
 
   const dat = (x: Partial<BaoLanh>) => setB((c) => ({ ...c, ...x }));
@@ -71,7 +80,7 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
   const xem = (k: string) => (daBam || cham[k] ? loi[k] : undefined);
   const roi = (k: string) => ({ onBlur: () => setCham((c) => ({ ...c, [k]: true })) });
 
-  const chu = (k: "so_hd" | "khach_hang" | "du_an" | "loai_bao_lanh" | "ngan_hang" | "so_thu", nhan: string) => (
+  const chu = (k: "so_hd" | "khach_hang" | "du_an" | "ngan_hang" | "so_thu", nhan: string) => (
     <Truong nhan={nhan} loi={daBam ? loi[k] : undefined}>
       <input value={b[k]} list={`ds-${k}`} onChange={(e) => dat({ [k]: e.target.value })} />
     </Truong>
@@ -79,7 +88,8 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
 
   const doiHetHan = (iso: string | null) => {
     // Lịch đang đúng mặc định thì dời theo ngày hết hạn mới.
-    if (iso && lich.length && lichGoc && giongMacDinh(lich, lichGoc)) setLich(lichMacDinh(iso).map(dong));
+    const lichMoi = iso && lich.length && lichGoc && doiLichTheoHan(lich, lichGoc, iso);
+    if (lichMoi) setLich(lichMoi.map(dong));
     if (iso) setLichGoc(iso);
     dat({ ngay_het_han: iso ?? "" });
   };
@@ -104,21 +114,28 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
     }
   };
 
+  const canhBao = !chiXem && b.ngay_het_han && canhBaoHan(b.ngay_het_han);
+
   return (
     <HopThoai
-      tieuDe={b.id ? "Sửa thư bảo lãnh" : "Thêm thư bảo lãnh"}
+      tieuDe={chiXem ? "Chi tiết thư bảo lãnh đã xóa" : b.id ? "Sửa thư bảo lãnh" : "Thêm thư bảo lãnh"}
       rong={860}
-      giuKhiEsc
+      giuKhiEsc={!chiXem}
       onDong={p.onDong}
       loi={daBam && coLoi ? LOI_FORM : loiLuu}
       nut={
-        <>
-          <button onClick={p.onDong}>Hủy</button>
-          <button className="chinh" disabled={dangLuu} onClick={() => luu()}>Lưu</button>
-        </>
+        chiXem ? (
+          <button onClick={p.onDong}>Đóng</button>
+        ) : (
+          <>
+            <button onClick={p.onDong}>Hủy</button>
+            <button className="chinh" disabled={dangLuu} onClick={() => luu()}>Lưu</button>
+          </>
+        )
       }
     >
-      {(["khach_hang", "du_an", "loai_bao_lanh", "ngan_hang"] as const).map((k) => (
+      <fieldset className="khung-form" disabled={chiXem}>
+      {(["khach_hang", "du_an", "ngan_hang"] as const).map((k) => (
         <datalist key={k} id={`ds-${k}`}>
           {goiY[k]?.map((v) => <option key={v} value={v} />)}
         </datalist>
@@ -132,7 +149,12 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
 
       <h3>Thông tin thư bảo lãnh phát hành</h3>
       <div className="luoi">
-        {chu("loai_bao_lanh", "Loại bảo lãnh")}
+        <ODanhMuc
+          nhan="Loại bảo lãnh"
+          dm={danhMuc.find((d) => d.khoa === "loai_bao_lanh")}
+          giaTri={b.danh_muc.loai_bao_lanh ?? []}
+          onDoi={(s) => dat({ danh_muc: { ...b.danh_muc, loai_bao_lanh: s } })}
+        />
         {chu("ngan_hang", "Ngân hàng phát hành")}
         {chu("so_thu", "Số thư bảo lãnh")}
         <Truong nhan="Ngày phát hành" loi={loi.phat_hanh} goiY={b.ngay_phat_hanh && ngayChu(b.ngay_phat_hanh)}>
@@ -158,7 +180,7 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
 
       <h3>Thông tin gia hạn</h3>
       <div className="luoi">
-        <Truong nhan="Ngày hết hạn" batBuoc loi={xem("het_han")} goiY={b.ngay_het_han && ngayChu(b.ngay_het_han)}>
+        <Truong nhan="Ngày hết hạn" batBuoc loi={xem("het_han")} goiY={b.ngay_het_han && <>{ngayChu(b.ngay_het_han)}{canhBao && <span className="loi con-han">{canhBao}</span>}</>}>
           <span {...roi("het_han")}>
             <ONgay giaTri={b.ngay_het_han || null} onDoi={doiHetHan} onSai={datHong("het_han")} />
           </span>
@@ -177,7 +199,7 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
         <button type="button" onClick={() => setLich([...lich, dong(nhacMoi(`${b.ngay_het_han || homNay()}T09:00`))])}>
           Thêm lần nhắc
         </button>
-        <small>Mặc định: 09:00 trước 3 ngày, trước 1 ngày và đúng ngày hết hạn.</small>
+        <small>Mặc định: 09:00 trước ngày hết hạn 12, 11 và 10 ngày.</small>
       </div>
       {lich.length > 0 && (
         <ul className="lich">
@@ -188,10 +210,13 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
             return (
               <li key={n.khoa}>
                 <ONgay nhan="Ngày nhắc" thieu={thieu && !d} giaTri={d || null} onDoi={(x) => doi(`${x ?? ""}T${g}`)} />
-                <OGio nhan="Giờ nhắc" thieu={thieu && !g} banDau={g} onDoi={(x) => doi(`${d}T${x}`)} />
+                {/* Ô type="time" bị khóa thì trình duyệt hiện thêm giây. */}
+                {chiXem
+                  ? <input className="gio" aria-label="Giờ nhắc" value={g} readOnly />
+                  : <OGio nhan="Giờ nhắc" thieu={thieu && !g} banDau={g} onDoi={(x) => doi(`${d}T${x}`)} />}
                 {thieu || !duGio(n)
                   ? <small className="loi">{thieu ? "Nhập đủ ngày và giờ nhắc" : ""}</small>
-                  : <small title={n.mail_loi ?? undefined}>{trangThai(n)}</small>}
+                  : <small title={n.mail_loi ?? undefined}>{trangThai(n, chiXem)}</small>}
                 <button type="button" className="nhe" onClick={() => setLich(lich.filter((x) => x.khoa !== n.khoa))}>Bỏ</button>
               </li>
             );
@@ -214,6 +239,7 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
       <Truong nhan="Ghi chú" loi={loi.ghi_chu} goiY={demGhiChu}>
         <textarea rows={3} value={b.ghi_chu} onChange={(e) => dat({ ghi_chu: e.target.value })} />
       </Truong>
+      </fieldset>
 
       {hoiKhongLich && (
         <HopThoai

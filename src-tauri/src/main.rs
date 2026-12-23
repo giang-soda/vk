@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod danh_muc;
 mod db;
 mod excel;
 mod khoi_dong;
@@ -48,6 +49,16 @@ fn nhan_thoat(tu_mo_lai: bool) -> String {
     }
 }
 
+/// Chưa có cửa sổ nào khi mở dữ liệu, nên báo lỗi bằng hộp thoại của Windows.
+fn bao_loi_mo(e: &str) {
+    use windows::core::HSTRING;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let s = format!("Không mở được dữ liệu nên ứng dụng chưa chạy và chưa nhắc hạn.\n\n{e}");
+    unsafe {
+        MessageBoxW(None, &HSTRING::from(s), &HSTRING::from("Soda - Sổ theo dõi thư bảo lãnh"), MB_OK | MB_ICONERROR);
+    }
+}
+
 /// Tham số khi khởi động cùng Windows: chạy ẩn dưới khay hệ thống.
 const CO_AN: &str = "--an";
 
@@ -63,29 +74,35 @@ fn mo_cua_so_chinh(app: &AppHandle) {
 #[derive(Default)]
 pub struct CanMo(pub Mutex<Option<i64>>);
 
+/// Mở chi tiết một thư ở cửa sổ chính, từ toast hoặc cửa sổ nhắc. Tính là đã xem.
+pub fn mo_ban_ghi(app: &AppHandle, id: i64) {
+    *app.state::<CanMo>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+    let _ = db::da_xem_ban_ghi(&app.state::<Kho>().khoa(), id);
+    let _ = app.emit("du-lieu-doi", ());
+    lich::hien_cua_so_nhac(app);
+    // Còn thư khác cần xem thì dời cửa sổ nhắc vào góc để không che chi tiết vừa mở.
+    if let Some(w) = app.get_webview_window("nhac") {
+        if let (Ok(Some(m)), Ok(k)) = (w.primary_monitor(), w.outer_size()) {
+            let v = m.work_area();
+            let _ = w.set_position(tauri::PhysicalPosition::new(
+                v.position.x + v.size.width as i32 - k.width as i32,
+                v.position.y + v.size.height as i32 - k.height as i32,
+            ));
+        }
+    }
+    let _ = app.emit("mo-ban-ghi", ());
+    mo_cua_so_chinh(app);
+}
+
 /// Mở ứng dụng theo tham số dòng lệnh; nếu đến từ toast thì mở luôn bản ghi.
 fn mo_theo_tham_so(app: &AppHandle, ts: &[String]) {
     if ts.iter().any(|a| a == CO_AN) {
         return;
     }
-    if let Some(id) = thong_bao::id_can_mo(ts) {
-        *app.state::<CanMo>().0.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-        let _ = db::da_xem_ban_ghi(&app.state::<Kho>().khoa(), id);
-        let _ = app.emit("du-lieu-doi", ());
-        lich::hien_cua_so_nhac(app);
-        // Còn thư khác cần xem thì dời cửa sổ nhắc vào góc để không che chi tiết vừa mở.
-        if let Some(w) = app.get_webview_window("nhac") {
-            if let (Ok(Some(m)), Ok(k)) = (w.primary_monitor(), w.outer_size()) {
-                let v = m.work_area();
-                let _ = w.set_position(tauri::PhysicalPosition::new(
-                    v.position.x + v.size.width as i32 - k.width as i32,
-                    v.position.y + v.size.height as i32 - k.height as i32,
-                ));
-            }
-        }
-        let _ = app.emit("mo-ban-ghi", ());
+    match thong_bao::id_can_mo(ts) {
+        Some(id) => mo_ban_ghi(app, id),
+        None => mo_cua_so_chinh(app),
     }
-    mo_cua_so_chinh(app);
 }
 
 fn khi_dong_cua_so(app: &AppHandle, nhan: &str) {
@@ -95,6 +112,7 @@ fn khi_dong_cua_so(app: &AppHandle, nhan: &str) {
         let luc = (chrono::Local::now() + chrono::Duration::minutes(30))
             .format(db::DINH_DANG_GIO)
             .to_string();
+        app.state::<lich::NhacThu>().tat();
         let c = kho.khoa();
         if let Ok(ds) = db::dialog_dang_hien(&c, &db::bay_gio()) {
             let ids: Vec<i64> = ds.iter().map(|n| n.id).collect();
@@ -122,12 +140,16 @@ fn main() {
                 thu_muc = std::env::var("TBL_DATA_DIR").map_or(thu_muc.join("dev"), Into::into);
             }
             std::fs::create_dir_all(&thu_muc)?;
-            let c = db::mo(&thu_muc.join("du-lieu.db"))?;
+            let c = db::mo(&thu_muc.join("du-lieu.db")).unwrap_or_else(|e| {
+                bao_loi_mo(&e);
+                std::process::exit(1)
+            });
             // Ghi lại mỗi lần chạy để đường dẫn luôn đúng sau khi cài lại hoặc cập nhật.
             let cau_hinh = db::doc_cau_hinh(&c)?;
             let _ = khoi_dong::dat(cau_hinh.tu_khoi_dong, false);
             app.manage(Kho(Mutex::new(c)));
             app.manage(CanMo::default());
+            app.manage(lich::NhacThu::default());
             let danh_thuc = lich::bat_dau(app.handle());
             app.manage(danh_thuc);
 
@@ -180,11 +202,17 @@ fn main() {
             lenh::loc_ids,
             lenh::theo_ids,
             lenh::goi_y,
+            lenh::ds_danh_muc,
+            lenh::them_gia_tri,
+            lenh::doi_ten_gia_tri,
+            lenh::xoa_gia_tri,
+            lenh::dat_kieu_danh_muc,
             lenh::luu_bao_lanh,
             lenh::xoa_bao_lanh,
             lenh::khoi_phuc,
             lenh::xoa_vinh_vien,
             lenh::lay_can_mo,
+            lenh::mo_chi_tiet,
             lenh::nhac_dang_hien,
             lenh::da_xem,
             lenh::nhac_lai,
@@ -193,6 +221,7 @@ fn main() {
             lenh::doc_cau_hinh,
             lenh::luu_cau_hinh,
             lenh::gui_mail_thu,
+            lenh::thong_bao_thu,
             lenh::doc_excel,
             lenh::nhap_excel,
             lenh::xuat_excel,

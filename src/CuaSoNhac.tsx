@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import { type NhacDenHan, conBaoNhieu, congNgay, goi, hienSo, homNay, isoGio, ngayChu, useTuTai } from "./api";
+import { type NhacDenHan, conBaoNhieu, congNgay, goi, hienSo, homNay, isoGio, ngayChu, tenDaChon, useTuTai } from "./api";
 
 const sau = (phut: number) => isoGio(new Date(Date.now() + phut * 60000));
 const HEN: [string, () => string][] = [
@@ -21,6 +21,7 @@ export function CuaSoNhac() {
 
   const xem = (ids: number[]) => goi("da_xem", { ids }).catch((e) => setLoi(String(e)));
   const lai = (ids: number[]) => goi("nhac_lai", { ids, luc: HEN[hen][1]() }).catch((e) => setLoi(String(e)));
+  const mo = (id: number) => goi("mo_chi_tiet", { id }).catch((e) => setLoi(String(e)));
   const tatCa = ds.map((n) => n.id);
 
   return (
@@ -47,7 +48,7 @@ export function CuaSoNhac() {
                   ["Dự án", b.du_an],
                   ["Số HĐ", b.so_hd],
                   ["Số thư bảo lãnh", b.so_thu],
-                  ["Loại bảo lãnh", b.loai_bao_lanh],
+                  ["Loại bảo lãnh", tenDaChon(b, "loai_bao_lanh")],
                   ["Ngân hàng", b.ngan_hang],
                   ["Giá trị", b.gia_tri ? hienSo(b.gia_tri) : ""],
                   ["Gia hạn", b.can_gia_han ? "Có phải gia hạn" : ""],
@@ -56,6 +57,8 @@ export function CuaSoNhac() {
               ).filter(([, v]) => v).map(([t, v]) => <div key={t}><dt>{t}</dt><dd>{v}</dd></div>)}
             </dl>
             <div className="hang cuoi">
+              {/* Thông báo thử dùng thư mẫu, không có gì để mở. */}
+              <button disabled={!b.id} title={b.id ? "" : "Thông báo thử không có thư bảo lãnh để mở"} onClick={() => mo(b.id)}>Xem chi tiết</button>
               <button onClick={() => lai([id])}>Nhắc lại sau</button>
               <button className="chinh" onClick={() => xem([id])}>Đã xem</button>
             </div>

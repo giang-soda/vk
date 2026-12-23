@@ -154,7 +154,7 @@ pub fn soan(n: &NhacDenHan) -> (String, String, String) {
         ("Số HĐ", b.so_hd.clone()),
         ("Khách hàng", b.khach_hang.clone()),
         ("Dự án", b.du_an.clone()),
-        ("Loại bảo lãnh", b.loai_bao_lanh.clone()),
+        ("Loại bảo lãnh", crate::danh_muc::ten_da_chon(b, crate::danh_muc::LOAI_BAO_LANH)),
         ("Ngân hàng phát hành", b.ngan_hang.clone()),
         ("Số thư bảo lãnh", b.so_thu.clone()),
         ("Ngày phát hành", b.ngay_phat_hanh.as_deref().map(ngay_chu).unwrap_or_default()),

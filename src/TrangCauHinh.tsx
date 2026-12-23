@@ -1,7 +1,10 @@
-import { getVersion } from "@tauri-apps/api/app";
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { type CauHinh, goi, hienNgay, laEmail } from "./api";
 import { LOI_FORM, LoiForm, OEmail, Truong, toiOSai } from "./chung";
+
+type Kieu = "luu" | "mail" | "windows";
+const DANG: Record<Kieu, string> = { luu: "Đang lưu…", mail: "Đang gửi thử…", windows: "Đang thông báo thử…" };
+const THU_LOI = { luu: "tải lại không được", mail: "gửi thử không được", windows: "thông báo thử chưa hiện đủ" };
 
 export function TrangCauHinh(p: { cauHinh: CauHinh; onLuu: () => Promise<void>; bao: (s: string) => void }) {
   const [h, setH] = useState(p.cauHinh);
@@ -9,13 +12,9 @@ export function TrangCauHinh(p: { cauHinh: CauHinh; onLuu: () => Promise<void>; 
   const [nhanHong, setNhanHong] = useState(false);
   const [cham, setCham] = useState<Record<string, boolean>>({});
   /** Nút vừa bấm: gửi thử cần đủ thông tin mail, chỉ lưu thì không. */
-  const [daBam, setDaBam] = useState<"" | "luu" | "thu">("");
+  const [daBam, setDaBam] = useState<"" | Kieu>("");
   const [loiLuu, setLoiLuu] = useState("");
   const [ban, setBan] = useState("");
-  const [phienBan, setPhienBan] = useState("");
-  useEffect(() => {
-    getVersion().then(setPhienBan, () => {});
-  }, []);
   const dat = (x: Partial<CauHinh>) => setH((c) => ({ ...c, ...x }));
 
   const kiemTra = (thu: boolean) => {
@@ -29,16 +28,16 @@ export function TrangCauHinh(p: { cauHinh: CauHinh; onLuu: () => Promise<void>; 
     if (thu && !h.email_nhan.length) l.nhan = "Chưa có email nhận";
     return l;
   };
-  const loi = kiemTra(daBam === "thu");
+  const loi = kiemTra(daBam === "mail");
   const coLoi = Object.keys(loi).length > 0 || nhanHong;
   const xem = (k: string) => (daBam || cham[k] ? loi[k] : undefined);
   const roi = (k: string) => ({ onBlur: () => setCham((c) => ({ ...c, [k]: true })) });
 
-  const luu = async (thu: boolean) => {
+  const luu = async (kieu: Kieu) => {
     setLoiLuu("");
-    setDaBam(thu ? "thu" : "luu");
-    if (Object.keys(kiemTra(thu)).length || nhanHong) return toiOSai();
-    setBan(thu ? "Đang gửi thử…" : "Đang lưu…");
+    setDaBam(kieu);
+    if (Object.keys(kiemTra(kieu === "mail")).length || nhanHong) return toiOSai();
+    setBan(DANG[kieu]);
     let daLuu = false;
     try {
       await goi("luu_cau_hinh", { h, matkhau: mk });
@@ -46,10 +45,14 @@ export function TrangCauHinh(p: { cauHinh: CauHinh; onLuu: () => Promise<void>; 
       if (mk.trim()) dat({ co_mat_khau: true });
       setMk("");
       await p.onLuu();
-      p.bao(thu ? `Đã gửi email thử tới ${await goi<string>("gui_mail_thu")}` : "Đã lưu cấu hình");
+      if (kieu === "mail") p.bao(`Đã gửi email thử tới ${await goi<string>("gui_mail_thu")}`);
+      else if (kieu === "windows") {
+        await goi("thong_bao_thu");
+        p.bao("Đã hiện cửa sổ nhắc và toast thử. Nếu không thấy toast, kiểm tra chế độ Không làm phiền của Windows.");
+      } else p.bao("Đã lưu cấu hình");
       setDaBam("");
     } catch (e) {
-      setLoiLuu(daLuu ? `Đã lưu cấu hình nhưng gửi thử không được. ${e}` : `Không lưu được: ${e}`);
+      setLoiLuu(daLuu ? `Đã lưu cấu hình nhưng ${THU_LOI[kieu]}. ${e}` : `Không lưu được: ${e}`);
     }
     setBan("");
   };
@@ -127,12 +130,11 @@ export function TrangCauHinh(p: { cauHinh: CauHinh; onLuu: () => Promise<void>; 
 
       <div className="hang">
         <LoiForm loi={daBam && coLoi ? LOI_FORM : loiLuu} />
-        <button className="chinh" disabled={!!ban} onClick={() => luu(false)}>Lưu cấu hình</button>
-        <button disabled={!!ban} onClick={() => luu(true)}>Lưu và gửi email thử</button>
+        <button className="chinh" disabled={!!ban} onClick={() => luu("luu")}>Lưu cấu hình</button>
+        <button disabled={!!ban} onClick={() => luu("mail")}>Lưu và gửi email thử</button>
+        <button disabled={!!ban} onClick={() => luu("windows")}>Lưu và thông báo thử trên Windows</button>
         <small role="status">{ban}</small>
       </div>
-
-      {phienBan && <small>Phiên bản {phienBan}</small>}
     </main>
   );
 }

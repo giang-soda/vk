@@ -1,6 +1,7 @@
 //! Các lệnh giao diện gọi xuống.
 
 use crate::db::{self, bay_gio, BaoLanh, CauHinh, KetQua, MailLoi, NhacDenHan, TrangDanhSach, TruyVan};
+use crate::danh_muc::{self, DanhMuc};
 use crate::{excel, khoi_dong, lich, mail, Kho};
 use std::collections::{BTreeMap, HashSet};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -30,6 +31,40 @@ pub fn theo_ids(kho: State<Kho>, ids: Vec<i64>, daxoa: bool) -> KetQua<Vec<BaoLa
 #[tauri::command(async)]
 pub fn goi_y(kho: State<Kho>) -> KetQua<BTreeMap<&'static str, Vec<String>>> {
     db::goi_y(&kho.khoa())
+}
+
+/// `dem`: đếm cả số thư đang dùng từng giá trị, chỉ trang Danh mục cần.
+#[tauri::command(async)]
+pub fn ds_danh_muc(kho: State<Kho>, dem: bool) -> KetQua<Vec<DanhMuc>> {
+    danh_muc::tat_ca(&kho.khoa(), dem)
+}
+
+#[tauri::command(async)]
+pub fn them_gia_tri(app: AppHandle, kho: State<Kho>, khoa: String, ten: String) -> KetQua<i64> {
+    let id = danh_muc::them(&kho.khoa(), &khoa, &ten)?;
+    da_doi(&app);
+    Ok(id)
+}
+
+#[tauri::command(async)]
+pub fn doi_ten_gia_tri(app: AppHandle, kho: State<Kho>, id: i64, ten: String) -> KetQua<()> {
+    danh_muc::doi_ten(&kho.khoa(), id, &ten)?;
+    da_doi(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn xoa_gia_tri(app: AppHandle, kho: State<Kho>, id: i64) -> KetQua<()> {
+    danh_muc::xoa(&kho.khoa(), id)?;
+    da_doi(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn dat_kieu_danh_muc(app: AppHandle, kho: State<Kho>, khoa: String, nhieu: bool) -> KetQua<()> {
+    danh_muc::dat_kieu(&kho.khoa(), &khoa, nhieu)?;
+    da_doi(&app);
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -67,13 +102,25 @@ pub fn lay_can_mo(cho: State<crate::CanMo>) -> Option<i64> {
 }
 
 #[tauri::command(async)]
-pub fn nhac_dang_hien(kho: State<Kho>) -> KetQua<Vec<NhacDenHan>> {
-    db::dialog_dang_hien(&kho.khoa(), &bay_gio())
+pub fn mo_chi_tiet(app: AppHandle, id: i64) {
+    crate::mo_ban_ghi(&app, id);
+}
+
+#[tauri::command(async)]
+pub fn nhac_dang_hien(app: AppHandle) -> KetQua<Vec<NhacDenHan>> {
+    lich::dang_hien(&app)
+}
+
+fn tat_nhac_thu(app: &AppHandle, ids: &[i64]) {
+    if ids.contains(&lich::NhacThu::ID) {
+        app.state::<lich::NhacThu>().tat();
+    }
 }
 
 #[tauri::command(async)]
 pub fn da_xem(app: AppHandle, kho: State<Kho>, ids: Vec<i64>) -> KetQua<()> {
     db::da_xem(&kho.khoa(), &ids)?;
+    tat_nhac_thu(&app, &ids);
     da_doi(&app);
     Ok(())
 }
@@ -81,6 +128,7 @@ pub fn da_xem(app: AppHandle, kho: State<Kho>, ids: Vec<i64>) -> KetQua<()> {
 #[tauri::command(async)]
 pub fn nhac_lai(app: AppHandle, kho: State<Kho>, ids: Vec<i64>, luc: String) -> KetQua<()> {
     db::nhac_lai(&kho.khoa(), &ids, &luc)?;
+    tat_nhac_thu(&app, &ids);
     da_doi(&app);
     Ok(())
 }
@@ -141,12 +189,17 @@ pub fn gui_mail_thu(kho: State<Kho>) -> KetQua<String> {
 }
 
 #[tauri::command(async)]
+pub fn thong_bao_thu(app: AppHandle) -> KetQua<()> {
+    lich::thong_bao_thu(&app)
+}
+
+#[tauri::command(async)]
 pub fn doc_excel(kho: State<Kho>, path: String) -> KetQua<excel::KetQuaDoc> {
-    let (da_co, dd) = {
+    let (da_co, dd, dm) = {
         let c = kho.khoa();
-        (db::danh_sach(&c)?, db::doc_cau_hinh(&c)?.dinh_dang_ngay)
+        (db::danh_sach(&c)?, db::doc_cau_hinh(&c)?.dinh_dang_ngay, danh_muc::tat_ca(&c, false)?)
     };
-    excel::doc(&path, &da_co, &dd)
+    excel::doc(&path, &da_co, &dd, &dm)
 }
 
 #[tauri::command(async)]

@@ -5,7 +5,7 @@ use crate::db::{loi, KetQua};
 use tauri::{AppHandle, Manager};
 use windows::core::HSTRING;
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+use windows::UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager};
 use winreg::{enums::HKEY_CURRENT_USER, RegKey};
 
 // Bản chạy thử dùng tên riêng để không giành liên kết của bản chính. Tên bản chính có trong hooks.nsh.
@@ -70,16 +70,28 @@ fn xml(id: Option<i64>, tieu_de: &str, noi_dung: &str) -> String {
     )
 }
 
+fn gui(id: Option<i64>, tieu_de: &str, noi_dung: &str) -> windows::core::Result<NotificationSetting> {
+    let x = XmlDocument::new()?;
+    x.LoadXml(&HSTRING::from(xml(id, tieu_de, noi_dung)))?;
+    let n = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
+    n.Show(&ToastNotification::CreateToastNotification(&x)?)?;
+    // Không đọc được trạng thái thì coi như đang bật.
+    Ok(n.Setting().unwrap_or(NotificationSetting::Enabled))
+}
+
 /// `id`: bản ghi sẽ mở khi bấm; không có thì chỉ mở ứng dụng.
 pub fn hien(id: Option<i64>, tieu_de: &str, noi_dung: &str) {
-    let kq = (|| -> windows::core::Result<()> {
-        let x = XmlDocument::new()?;
-        x.LoadXml(&HSTRING::from(xml(id, tieu_de, noi_dung)))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?
-            .Show(&ToastNotification::CreateToastNotification(&x)?)
-    })();
-    if let Err(e) = kq {
+    if let Err(e) = gui(id, tieu_de, noi_dung) {
         eprintln!("Không hiện được toast: {e}");
+    }
+}
+
+/// Toast thử: báo lỗi nếu Windows đang chặn thông báo của ứng dụng.
+pub fn thu(tieu_de: &str, noi_dung: &str) -> KetQua<()> {
+    match gui(None, tieu_de, noi_dung) {
+        Ok(NotificationSetting::Enabled) => Ok(()),
+        Ok(_) => Err("Windows đang tắt thông báo của ứng dụng. Bật lại trong Cài đặt > Hệ thống > Thông báo.".into()),
+        Err(e) => Err(format!("Windows không hiện được toast: {e}")),
     }
 }
 

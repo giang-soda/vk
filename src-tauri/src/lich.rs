@@ -1,8 +1,9 @@
 //! Hai tác vụ nền quét SQLite mỗi 30 giây: một cho dialog/toast, một cho email.
 //! Tách riêng để mạng chậm không làm trễ thông báo trên màn hình.
 
-use crate::db::{self, bay_gio, KetQua};
+use crate::db::{self, bay_gio, BaoLanh, KetQua, NhacDenHan};
 use crate::{mail, thong_bao, Kho};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
@@ -65,7 +66,7 @@ fn quet_dialog(app: &AppHandle) -> KetQua<()> {
         for n in &moi {
             thong_bao::hien(
                 Some(n.bao_lanh.id),
-                &format!("Thư bảo lãnh {}", mail::con_bao_nhieu(n.con_ngay)),
+                &tieu_de_toast(n),
                 &mail::ten_ngan(&n.bao_lanh),
             );
         }
@@ -77,9 +78,61 @@ fn quet_dialog(app: &AppHandle) -> KetQua<()> {
     Ok(())
 }
 
+/// Đang hiện thông báo thử từ trang Cấu hình. Chỉ nằm trong bộ nhớ, không ghi vào sổ.
+#[derive(Default)]
+pub struct NhacThu(AtomicBool);
+
+impl NhacThu {
+    /// Id không trùng với lần nhắc thật nào.
+    pub const ID: i64 = 0;
+
+    pub fn tat(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+fn mau_thu() -> NhacDenHan {
+    let han = chrono::Local::now().date_naive() + chrono::Duration::days(12);
+    NhacDenHan {
+        id: NhacThu::ID,
+        so_lan_thu: 0,
+        con_ngay: 12,
+        bao_lanh: BaoLanh {
+            khach_hang: "Thông báo thử".into(),
+            so_hd: "HD-THU".into(),
+            so_thu: "BL-THU".into(),
+            ngay_het_han: han.to_string(),
+            ghi_chu: "Đây là thông báo thử từ trang Cấu hình, không phải thư bảo lãnh thật.".into(),
+            ..Default::default()
+        },
+    }
+}
+
+/// Hiện cửa sổ nhắc và toast giống hệt lúc đến giờ, bằng một thư mẫu.
+pub fn thong_bao_thu(app: &AppHandle) -> KetQua<()> {
+    app.state::<NhacThu>().0.store(true, Ordering::Relaxed);
+    let _ = app.emit("du-lieu-doi", ());
+    hien_cua_so_nhac(app);
+    let n = mau_thu();
+    thong_bao::thu(&tieu_de_toast(&n), &mail::ten_ngan(&n.bao_lanh))
+}
+
+fn tieu_de_toast(n: &NhacDenHan) -> String {
+    format!("Thư bảo lãnh {}", mail::con_bao_nhieu(n.con_ngay))
+}
+
+/// Các lần nhắc cửa sổ nhắc phải hiện, kể cả thông báo thử.
+pub fn dang_hien(app: &AppHandle) -> KetQua<Vec<NhacDenHan>> {
+    let mut ds = db::dialog_dang_hien(&app.state::<Kho>().khoa(), &bay_gio())?;
+    if app.state::<NhacThu>().0.load(Ordering::Relaxed) {
+        ds.insert(0, mau_thu());
+    }
+    Ok(ds)
+}
+
 /// Hiện cửa sổ nhắc nếu còn mục chưa xem, ngược lại thì ẩn.
 pub fn hien_cua_so_nhac(app: &AppHandle) {
-    let con = db::dialog_dang_hien(&app.state::<Kho>().khoa(), &bay_gio()).is_ok_and(|d| !d.is_empty());
+    let con = dang_hien(app).is_ok_and(|d| !d.is_empty());
     let Some(w) = app.get_webview_window("nhac") else { return };
     if con {
         if !w.is_visible().unwrap_or(false) {

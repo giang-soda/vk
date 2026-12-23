@@ -1,5 +1,6 @@
 //! Lưu trữ SQLite: bản ghi bảo lãnh, lịch nhắc và cài đặt.
 
+use crate::danh_muc;
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
@@ -27,7 +28,8 @@ pub struct BaoLanh {
     pub so_hd: String,
     pub khach_hang: String,
     pub du_an: String,
-    pub loai_bao_lanh: String,
+    /// Các giá trị đã chọn theo từng danh mục, ví dụ "loai_bao_lanh".
+    pub danh_muc: danh_muc::DanhMucCuaThu,
     pub ngan_hang: String,
     pub so_thu: String,
     pub ngay_phat_hanh: Option<String>,
@@ -64,25 +66,68 @@ pub struct NhacDenHan {
     pub bao_lanh: BaoLanh,
 }
 
+/// Phiên bản cấu trúc dữ liệu, ghi trong `user_version` của file. Đổi cấu trúc thì tăng số này và
+/// thêm một bước vào `nang_cap`; mỗi file chỉ đi qua mỗi bước một lần.
+const PHIEN_BAN: i64 = 1;
+
 pub fn mo(duong_dan: &std::path::Path) -> KetQua<Connection> {
     let c = Connection::open(duong_dan).map_err(loi)?;
+    let v = phien_ban(&c)?;
+    let co_du_lieu: bool =
+        c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name='bao_lanh')", [], |r| r.get(0)).map_err(loi)?;
+    if v < PHIEN_BAN && co_du_lieu {
+        // Không ghi đè bản sao của lần nâng cấp trước.
+        let ten = format!("du-lieu-truoc-nang-cap-{}.db", Local::now().format("%Y%m%d-%H%M%S"));
+        let sao = duong_dan.with_file_name(ten);
+        c.execute("VACUUM INTO ?1", [sao.to_string_lossy()])
+            .map_err(|e| format!("Không sao lưu được dữ liệu trước khi nâng cấp: {e}"))?;
+    }
     khoi_tao(&c)?;
     Ok(c)
 }
 
+fn phien_ban(c: &Connection) -> KetQua<i64> {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(loi)
+}
+
+/// Chuẩn bị kết nối và nâng cấp file cũ nếu cần.
 pub fn khoi_tao(c: &Connection) -> KetQua<()> {
     c.create_scalar_function(
         "bo_dau",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |x| Ok(crate::excel::rut_gon(&x.get::<String>(0)?)),
+        |x| Ok(crate::excel::rut_gon(&x.get::<Option<String>>(0)?.unwrap_or_default())),
     )
     .map_err(loi)?;
+    c.execute_batch("PRAGMA foreign_keys = ON;").map_err(loi)?;
+    nang_cap(c)?;
+    danh_muc::them_danh_muc_moi(c)
+}
+
+/// Cả bước nâng cấp nằm trong một giao dịch: hỏng giữa chừng thì file trở về như cũ.
+fn nang_cap(c: &Connection) -> KetQua<()> {
+    let v = phien_ban(c)?;
+    if v > PHIEN_BAN {
+        return Err("Dữ liệu được tạo bởi phiên bản ứng dụng mới hơn. Hãy cài bản mới nhất.".into());
+    }
+    if v == PHIEN_BAN {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction().map_err(loi)?;
+    if v < 1 {
+        tao_bang_goc(&tx)?;
+        danh_muc::nang_cap_1(&tx)?;
+    }
+    tx.pragma_update(None, "user_version", PHIEN_BAN).map_err(loi)?;
+    tx.commit().map_err(loi)
+}
+
+/// Cấu trúc trước khi có số phiên bản. Giữ nguyên để file mới và file cũ đi cùng một đường.
+pub fn tao_bang_goc(c: &Connection) -> KetQua<()> {
     // mail_tt:   cho | da_gui | loi | that_bai | gop | bo_qua
     // dialog_tt: cho | dang_hien | nhac_lai | da_xem | gop | bo_qua
     c.execute_batch(
-        "PRAGMA foreign_keys = ON;
-         CREATE TABLE IF NOT EXISTS bao_lanh (
+        "         CREATE TABLE IF NOT EXISTS bao_lanh (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             so_hd TEXT NOT NULL, khach_hang TEXT NOT NULL, du_an TEXT NOT NULL,
             loai_bao_lanh TEXT NOT NULL, ngan_hang TEXT NOT NULL, so_thu TEXT NOT NULL,
@@ -121,9 +166,11 @@ pub fn khoi_tao(c: &Connection) -> KetQua<()> {
 
 // ---------- Bản ghi ----------
 
-const COT: &str = "b.id, b.so_hd, b.khach_hang, b.du_an, b.loai_bao_lanh, b.ngan_hang, b.so_thu,
+const COT: &str = const_format::concatcp!(
+    "b.id, b.so_hd, b.khach_hang, b.du_an, ", danh_muc::COT_DA_CHON, ", b.ngan_hang, b.so_thu,
     b.ngay_phat_hanh, b.gia_tri, b.ty_le_ky_quy, b.ngay_het_han, b.can_gia_han,
-    b.ghi_chu, b.emails";
+    b.ghi_chu, b.emails"
+);
 const SO_COT: usize = 14;
 
 fn doc_dong(r: &Row) -> rusqlite::Result<BaoLanh> {
@@ -133,7 +180,7 @@ fn doc_dong(r: &Row) -> rusqlite::Result<BaoLanh> {
         so_hd: r.get(1)?,
         khach_hang: r.get(2)?,
         du_an: r.get(3)?,
-        loai_bao_lanh: r.get(4)?,
+        danh_muc: danh_muc::doc_da_chon(&r.get::<_, String>(4)?),
         ngan_hang: r.get(5)?,
         so_thu: r.get(6)?,
         ngay_phat_hanh: r.get(7)?,
@@ -147,6 +194,17 @@ fn doc_dong(r: &Row) -> rusqlite::Result<BaoLanh> {
         nhac: vec![],
         xoa_luc: None,
     })
+}
+
+/// Đọc thêm sau `COT` với bảng `luu_tru`.
+const COT_DA_XOA: &str = ", b.xoa_luc, b.nhac";
+
+fn doc_dong_da_xoa(r: &Row, bay_gio: &str) -> rusqlite::Result<BaoLanh> {
+    let mut b = doc_dong(r)?;
+    b.xoa_luc = r.get(SO_COT)?;
+    b.nhac = serde_json::from_str(&r.get::<_, String>(SO_COT + 1)?).unwrap_or_default();
+    b.ngay_nhac_gia_han = ngay_nhac(&b.nhac, bay_gio);
+    Ok(b)
 }
 
 /// Gắn lịch nhắc và ngày nhắc sắp tới vào từng bản ghi.
@@ -182,6 +240,8 @@ const THU_TU: &str = "ORDER BY b.ngay_het_han, b.id DESC";
 
 /// Toàn bộ sổ, dùng cho nhập và xuất Excel. Giao diện dùng `trang_danh_sach`.
 pub fn danh_sach(c: &Connection) -> KetQua<Vec<BaoLanh>> {
+    // Một giao dịch đọc cho cả sổ, nếu không SQLite khóa và mở khóa file lại ở từng thư.
+    let c = &c.unchecked_transaction().map_err(loi)?;
     let ds = c
         .prepare(&format!("SELECT {COT} FROM bao_lanh b {THU_TU}"))
         .map_err(loi)?
@@ -193,15 +253,17 @@ pub fn danh_sach(c: &Connection) -> KetQua<Vec<BaoLanh>> {
 }
 
 pub fn theo_ids(c: &Connection, ids: &[i64], da_xoa: bool) -> KetQua<Vec<BaoLanh>> {
-    let bang = if da_xoa { "luu_tru" } else { "bao_lanh" };
+    let (bang, them) = if da_xoa { ("luu_tru", COT_DA_XOA) } else { ("bao_lanh", "") };
+    let nay = bay_gio();
     let mut st = c
-        .prepare(&format!("SELECT {COT} FROM {bang} b WHERE b.id=?1"))
+        .prepare(&format!("SELECT {COT}{them} FROM {bang} b WHERE b.id=?1"))
         .map_err(loi)?;
     let mut ds = vec![];
     for id in ids {
-        ds.extend(st.query_row([id], doc_dong).optional().map_err(loi)?);
+        let b = st.query_row([id], |r| if da_xoa { doc_dong_da_xoa(r, &nay) } else { doc_dong(r) });
+        ds.extend(b.optional().map_err(loi)?);
     }
-    kem_nhac(c, ds)
+    if da_xoa { Ok(ds) } else { kem_nhac(c, ds) }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -210,6 +272,8 @@ pub struct Loc {
     pub chu: String,
     pub tu: String,
     pub den: String,
+    /// Id các giá trị danh mục được tick, 0 là thư chưa chọn giá trị nào. Không có thì không lọc.
+    pub chon: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -262,7 +326,7 @@ impl TruyVan {
             "" if self.tab == "het" => return Ok("ORDER BY b.ngay_het_han DESC, b.id DESC".into()),
             "" => return Ok(THU_TU.into()),
             "so_hd" | "khach_hang" | "du_an" | "ngan_hang" | "so_thu" | "ghi_chu" => chu(&self.sap),
-            "loai" => chu("loai_bao_lanh"),
+            "loai" => format!("NULLIF(bo_dau({}),'')", danh_muc::bt_ten(danh_muc::LOAI_BAO_LANH)?),
             "phat_hanh" => "b.ngay_phat_hanh".into(),
             "gia_tri" => "b.gia_tri".into(),
             "ty_le" => "b.ty_le_ky_quy".into(),
@@ -317,7 +381,11 @@ fn dieu_kien(q: &TruyVan, bay_gio: &str) -> KetQua<(String, Vec<Value>)> {
             "so_hd" => chu("b.so_hd", &mut dk, &mut ts),
             "khach_hang" => chu("b.khach_hang", &mut dk, &mut ts),
             "du_an" => chu("b.du_an", &mut dk, &mut ts),
-            "loai" => chu("b.loai_bao_lanh", &mut dk, &mut ts),
+            "loai" => {
+                if let Some(ids) = &l.chon {
+                    dk.push_str(&format!(" AND {}", danh_muc::dk_loc(danh_muc::LOAI_BAO_LANH, ids)?));
+                }
+            }
             "ngan_hang" => chu("b.ngan_hang", &mut dk, &mut ts),
             "so_thu" => chu("b.so_thu", &mut dk, &mut ts),
             "ghi_chu" => chu("b.ghi_chu", &mut dk, &mut ts),
@@ -355,7 +423,7 @@ pub fn trang_danh_sach(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<Tra
     ts.push(so_dong.into());
     ts.push(((trang - 1) * so_dong).into());
     let da_xoa = q.tab == "xoa";
-    let them = if da_xoa { ", b.xoa_luc, b.nhac" } else { "" };
+    let them = if da_xoa { COT_DA_XOA } else { "" };
     let dong = c
         .prepare(&format!(
             "SELECT {COT}{them} FROM {} b WHERE {dk} {} LIMIT ? OFFSET ?",
@@ -363,15 +431,7 @@ pub fn trang_danh_sach(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<Tra
             q.thu_tu(bay_gio)?
         ))
         .map_err(loi)?
-        .query_map(params_from_iter(ts), |r| {
-            let mut b = doc_dong(r)?;
-            if da_xoa {
-                b.xoa_luc = r.get(SO_COT)?;
-                b.nhac = serde_json::from_str(&r.get::<_, String>(SO_COT + 1)?).unwrap_or_default();
-                b.ngay_nhac_gia_han = ngay_nhac(&b.nhac, bay_gio);
-            }
-            Ok(b)
-        })
+        .query_map(params_from_iter(ts), |r| if da_xoa { doc_dong_da_xoa(r, bay_gio) } else { doc_dong(r) })
         .map_err(loi)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(loi)?;
@@ -392,7 +452,7 @@ pub fn loc_ids(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<Vec<i64>> {
 
 /// Các giá trị đã dùng nhiều nhất của mỗi cột, để gợi ý khi nhập.
 pub fn goi_y(c: &Connection) -> KetQua<BTreeMap<&'static str, Vec<String>>> {
-    ["khach_hang", "du_an", "loai_bao_lanh", "ngan_hang"]
+    ["khach_hang", "du_an", "ngan_hang"]
         .into_iter()
         .map(|k| {
             let ds = c
@@ -421,10 +481,14 @@ pub fn doc_ngay(s: &str) -> KetQua<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| format!("Ngày không hợp lệ: {s}"))
 }
 
-/// 3 lần nhắc mặc định lúc 9h: trước 3 ngày, trước 1 ngày và đúng ngày hết hạn.
+/// 3 lần nhắc mặc định lúc 9h: trước 12, 11 và 10 ngày. Khớp với `lichMacDinh` trong api.ts.
 pub fn lich_mac_dinh(ngay_het_han: &str) -> KetQua<Vec<Nhac>> {
+    lich_truoc(ngay_het_han, &[12, 11, 10])
+}
+
+fn lich_truoc(ngay_het_han: &str, so_ngay: &[i64]) -> KetQua<Vec<Nhac>> {
     let d = doc_ngay(ngay_het_han)?;
-    Ok([3, 1, 0]
+    Ok(so_ngay
         .iter()
         .map(|n| Nhac {
             thoi_diem: format!("{}T09:00", d - Duration::days(*n)),
@@ -469,8 +533,10 @@ pub fn luu(c: &mut Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
     Ok(id)
 }
 
+/// Nhập từ Excel; giá trị danh mục chưa có thì được thêm luôn.
 pub fn luu_nhieu(c: &mut Connection, ds: &[BaoLanh], bay_gio: &str) -> KetQua<usize> {
     let tx = c.transaction().map_err(loi)?;
+    danh_muc::them_tu_excel(&tx, ds)?;
     for b in ds {
         luu_trong(&tx, b, bay_gio)?;
     }
@@ -485,7 +551,6 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
         b.so_hd.trim(),
         b.khach_hang.trim(),
         b.du_an.trim(),
-        b.loai_bao_lanh.trim(),
         b.ngan_hang.trim(),
         b.so_thu.trim(),
         b.ngay_phat_hanh,
@@ -499,10 +564,10 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
     ];
     let id = if b.id == 0 {
         c.execute(
-            "INSERT INTO bao_lanh (so_hd, khach_hang, du_an, loai_bao_lanh, ngan_hang, so_thu,
+            "INSERT INTO bao_lanh (so_hd, khach_hang, du_an, ngan_hang, so_thu,
                 ngay_phat_hanh, gia_tri, ty_le_ky_quy, ngay_het_han, can_gia_han,
                 ghi_chu, emails)
-             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13 WHERE ?14 = 0",
+             SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 WHERE ?13 = 0",
             p,
         )
         .map_err(loi)?;
@@ -510,10 +575,10 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
     } else {
         let n = c
             .execute(
-                "UPDATE bao_lanh SET so_hd=?1, khach_hang=?2, du_an=?3, loai_bao_lanh=?4,
-                    ngan_hang=?5, so_thu=?6, ngay_phat_hanh=?7, gia_tri=?8, ty_le_ky_quy=?9,
-                    ngay_het_han=?10, can_gia_han=?11, ghi_chu=?12,
-                    emails=?13 WHERE id=?14",
+                "UPDATE bao_lanh SET so_hd=?1, khach_hang=?2, du_an=?3,
+                    ngan_hang=?4, so_thu=?5, ngay_phat_hanh=?6, gia_tri=?7, ty_le_ky_quy=?8,
+                    ngay_het_han=?9, can_gia_han=?10, ghi_chu=?11,
+                    emails=?12 WHERE id=?13",
                 p,
             )
             .map_err(loi)?;
@@ -522,6 +587,8 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
         }
         b.id
     };
+
+    danh_muc::luu(c, id, b)?;
 
     // Lịch mong muốn, mỗi thời điểm chỉ một lần nhắc.
     let mut muon: BTreeSet<String> = BTreeSet::new();
@@ -559,7 +626,7 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
     Ok(id)
 }
 
-const COT_CHUNG: &str = "id, so_hd, khach_hang, du_an, loai_bao_lanh, ngan_hang, so_thu,
+const COT_CHUNG: &str = "id, so_hd, khach_hang, du_an, ngan_hang, so_thu,
     ngay_phat_hanh, gia_tri, ty_le_ky_quy, ngay_het_han, can_gia_han, ghi_chu, emails";
 
 /// Bản ghi đã xóa được giữ chừng này ngày rồi mới xóa hẳn.
@@ -736,13 +803,15 @@ pub fn nhac_lai(c: &Connection, ids: &[i64], luc: &str) -> KetQua<()> {
     Ok(())
 }
 
+/// Số lần thử gửi một email, tương đương khoảng 7 ngày ứng dụng chạy liên tục.
+/// Đếm theo lần thử chứ không theo ngày, để thời gian tắt máy không làm mất email.
+const MAIL_THU_TOI_DA: i64 = 4 + 7 * 24;
+
 pub fn mail_den_han(c: &Connection, bay_gio: &str) -> KetQua<Vec<NhacDenHan>> {
     gop(c, "mail", "'cho','loi'", bay_gio)?;
-    // Lỗi suốt 7 ngày thì ngừng thử.
-    let han = (doc_ngay(&bay_gio[..10])? - Duration::days(7)).to_string();
     c.execute(
-        "UPDATE nhac SET mail_tt='that_bai' WHERE mail_tt='loi' AND thoi_diem<?1",
-        [han],
+        "UPDATE nhac SET mail_tt='that_bai' WHERE mail_tt='loi' AND mail_lan_thu>=?1",
+        [MAIL_THU_TOI_DA],
     )
     .map_err(loi)?;
     lay_nhac(
@@ -885,15 +954,15 @@ mod tests {
         BaoLanh {
             so_thu: "MD1".into(),
             ngay_het_han: "2027-01-20".into(),
-            nhac: lich_mac_dinh("2027-01-20").unwrap(),
+            nhac: lich_truoc("2027-01-20", &[3, 1, 0]).unwrap(),
             ..Default::default()
         }
     }
 
     #[test]
     fn mac_dinh_ba_lan_luc_9h() {
-        let t: Vec<_> = mau().nhac.into_iter().map(|n| n.thoi_diem).collect();
-        assert_eq!(t, ["2027-01-17T09:00", "2027-01-19T09:00", "2027-01-20T09:00"]);
+        let t: Vec<_> = lich_mac_dinh("2027-01-20").unwrap().into_iter().map(|n| n.thoi_diem).collect();
+        assert_eq!(t, ["2027-01-08T09:00", "2027-01-09T09:00", "2027-01-10T09:00"]);
     }
 
     #[test]
@@ -938,6 +1007,25 @@ mod tests {
     }
 
     #[test]
+    fn may_tat_lau_mo_lai_chua_co_mang_van_gui_bu() {
+        let mut c = kho();
+        luu(&mut c, &mau(), "2027-01-01T08:00").unwrap();
+        // Mở máy sau 12 ngày, lần gửi đầu hỏng vì chưa có mạng.
+        let t = "2027-02-01T08:00";
+        let m = mail_den_han(&c, t).unwrap();
+        assert_eq!(m.len(), 1);
+        mail_hong(&c, &m[0], "mất mạng", t).unwrap();
+        assert_eq!(mail_den_han(&c, "2027-02-01T08:01").unwrap().len(), 1);
+        // Tắt máy thêm 10 ngày khi email còn lỗi: mở lại vẫn gửi tiếp.
+        let t = "2027-02-11T08:00";
+        let m = mail_den_han(&c, t).unwrap();
+        assert_eq!(m.len(), 1);
+        // Hỏng quá số lần cho phép thì mới ngừng.
+        c.execute("UPDATE nhac SET mail_lan_thu=?1 WHERE id=?2", params![MAIL_THU_TOI_DA, m[0].id]).unwrap();
+        assert!(mail_den_han(&c, t).unwrap().is_empty());
+    }
+
+    #[test]
     fn ngay_nhac_lay_lan_sap_toi() {
         let ds = mau().nhac;
         assert_eq!(ngay_nhac(&ds, "2027-01-17T09:00").unwrap(), "2027-01-19");
@@ -977,7 +1065,7 @@ mod tests {
             loc: loc
                 .iter()
                 .map(|(k, chu, tu, den)| {
-                    (k.to_string(), Loc { chu: chu.to_string(), tu: tu.to_string(), den: den.to_string() })
+                    (k.to_string(), Loc { chu: chu.to_string(), tu: tu.to_string(), den: den.to_string(), chon: None })
                 })
                 .collect(),
         };
@@ -1063,6 +1151,9 @@ mod tests {
         assert_eq!((r.tong, r.xoa, r.dong[0].nhac.len()), (1, 1, 3));
         assert_eq!(r.dong[0].xoa_luc.as_deref(), Some("2027-01-17T10:00"));
         assert_eq!(r.dong[0].ngay_nhac_gia_han.as_deref(), Some("2027-01-20"));
+        // Xem chi tiết thư đã xóa cũng có đủ lịch nhắc.
+        let ct = &theo_ids(&c, &[id], true).unwrap()[0];
+        assert_eq!((ct.nhac.len(), ct.xoa_luc.is_some(), ct.ghi_chu.as_str()), (3, true, "giữ nguyên"));
 
         assert_eq!(khoi_phuc(&mut c, &[id], "2027-01-19T10:00").unwrap(), 1);
         let sau = danh_sach(&c).unwrap();

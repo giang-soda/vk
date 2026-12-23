@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { MAU_NGAY, docNgay, hienNgay, laEmail, useDinhDang } from "./api";
+import { type DaChon, type DanhMuc, MAU_NGAY, docNgay, hienNgay, laEmail, useDinhDang } from "./api";
 
 export const LOI_FORM = "Có lỗi nhập liệu, vui lòng kiểm tra lại các ô viền đỏ.";
 
@@ -133,6 +133,84 @@ export function OGio(p: { banDau: string; onDoi: (gio: string) => void; nhan: st
   const [dau] = useState(p.banDau);
   return (
     <input type="time" aria-label={p.nhan} aria-invalid={p.thieu} defaultValue={dau} onChange={(e) => p.onDoi(e.target.value.slice(0, 5))} />
+  );
+}
+
+/**
+ * Ô chọn theo danh mục: chọn một thì là select, chọn nhiều thì là danh sách tick.
+ * Giá trị là chuỗi tên, nhiều giá trị nối bằng "; " như trong cơ sở dữ liệu.
+ */
+export function ODanhMuc(p: { nhan: string; dm?: DanhMuc; giaTri: DaChon[]; onDoi: (ds: DaChon[]) => void }) {
+  const id = useId();
+  const nut = useRef<HTMLButtonElement>(null);
+  const [vt, setVt] = useState<{ left: number; top: number; width: number; maxHeight: number } | null>(null);
+  const co = (x: DaChon) => p.giaTri.some((y) => y.id === x.id);
+  const chu = p.giaTri.map((x) => x.ten).join("; ");
+  const cua = p.dm?.gia_tri ?? [];
+  // Giá trị đang có mà danh mục chưa tải xong thì vẫn phải hiện.
+  const ds: DaChon[] = [...cua.map(({ id, ten }) => ({ id, ten })), ...p.giaTri.filter((x) => !cua.some((g) => g.id === x.id))];
+  const trong = p.dm && !ds.length && <small>Chưa có giá trị nào, thêm ở trang Danh mục.</small>;
+  if (!p.dm?.nhieu)
+    return (
+      <div className="truong">
+        <label htmlFor={id}>{p.nhan}</label>
+        <select id={id} value={p.giaTri[0]?.id ?? ""} onChange={(e) => p.onDoi(ds.filter((x) => String(x.id) === e.target.value))}>
+          <option value="">Chưa chọn</option>
+          {ds.map((x) => <option key={x.id} value={x.id}>{x.ten}</option>)}
+        </select>
+        {trong}
+      </div>
+    );
+  const dong = () => {
+    setVt(null);
+    nut.current?.focus();
+  };
+  return (
+    <div
+      className="truong"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape" || !vt) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dong();
+      }}
+    >
+      <label htmlFor={id}>{p.nhan}</label>
+      <button
+        type="button"
+        id={id}
+        ref={nut}
+        className="mo-chon"
+        aria-expanded={!!vt}
+        title={chu}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setVt({ left: r.left, top: r.bottom + 4, width: r.width, maxHeight: window.innerHeight - r.bottom - 16 });
+        }}
+      >
+        <span className={chu ? "" : "chua"}>{chu || "Chưa chọn"}</span>
+        <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden><path d="M1 1l4 4 4-4" /></svg>
+      </button>
+      {trong}
+      {vt && ds.length > 0 && (
+        <>
+          <div className="man" onClick={dong} />
+          <div className="bang-loc bang-cot" role="group" aria-label={p.nhan} style={vt}>
+            {ds.map((x, i) => (
+              <label key={x.id}>
+                <input
+                  type="checkbox"
+                  autoFocus={!i}
+                  checked={co(x)}
+                  onChange={(e) => p.onDoi(ds.filter((y) => (y === x ? e.target.checked : co(y))))}
+                />
+                {x.ten}
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 

@@ -15,7 +15,8 @@ export interface BaoLanh {
   so_hd: string;
   khach_hang: string;
   du_an: string;
-  loai_bao_lanh: string;
+  /** Các giá trị đã chọn theo khóa của danh mục, ví dụ "loai_bao_lanh". */
+  danh_muc: Record<string, DaChon[]>;
   ngan_hang: string;
   so_thu: string;
   ngay_phat_hanh: string | null; // YYYY-MM-DD
@@ -28,6 +29,25 @@ export interface BaoLanh {
   emails: string[];
   nhac: Nhac[];
   xoa_luc: string | null;
+}
+
+export interface DaChon { id: number; ten: string }
+
+/** Tên các giá trị đã chọn trong một danh mục, nối bằng "; ". */
+export const tenDaChon = (b: BaoLanh, khoa: string) => (b.danh_muc[khoa] ?? []).map((x) => x.ten).join("; ");
+
+export interface GiaTri {
+  id: number;
+  ten: string;
+  dang_dung: number;
+  da_xoa: number;
+}
+
+export interface DanhMuc {
+  khoa: string;
+  ten: string;
+  nhieu: boolean;
+  gia_tri: GiaTri[];
 }
 
 export interface TrangDanhSach {
@@ -114,7 +134,25 @@ export function docNgay(s: string, k: DinhDang): string | null {
 export const nhacMoi = (thoi_diem: string): Nhac => ({
   id: 0, thoi_diem, mail_tt: "", mail_loi: null, dialog_tt: "",
 });
-export const lichMacDinh = (hetHan: string) => [3, 1, 0].map((n) => nhacMoi(`${congNgay(hetHan, -n)}T09:00`));
+const lichTruoc = (hetHan: string, soNgay: number[]) => soNgay.map((n) => nhacMoi(`${congNgay(hetHan, -n)}T09:00`));
+/** Khớp với `lich_mac_dinh` trong db.rs. */
+const NGAY_NHAC = [12, 11, 10];
+export const cachNgay = (tu: string, den: string) => Math.round((Date.parse(den) - Date.parse(tu)) / 864e5);
+/** Chữ báo sắp hết hạn trong danh sách và form, bắt đầu cùng lần nhắc mặc định đầu tiên. */
+export function canhBaoHan(hetHan: string) {
+  const n = cachNgay(homNay(), hetHan);
+  return n >= 0 && n <= Math.max(...NGAY_NHAC) ? (n ? `Còn ${n} ngày` : "Hôm nay") : "";
+}
+export const lichMacDinh = (hetHan: string) => lichTruoc(hetHan, NGAY_NHAC);
+/** Mặc định của bản cũ, thư đã lưu trước đây còn dùng. */
+const lichMacDinhCu = (hetHan: string) => lichTruoc(hetHan, [3, 1, 0]);
+
+/** Lịch đang đúng một kiểu mặc định của hạn cũ thì trả về lịch cùng kiểu cho hạn mới, không thì null. */
+export function doiLichTheoHan(lich: Nhac[], hanCu: string, hanMoi: string) {
+  const khoa = (ds: Nhac[]) => ds.map((n) => n.thoi_diem).sort().join();
+  const kieu = [lichMacDinh, lichMacDinhCu].find((f) => khoa(f(hanCu)) === khoa(lich));
+  return kieu ? kieu(hanMoi) : null;
+}
 
 export const conBaoNhieu = (n: number) =>
   n === 0 ? "Hết hạn hôm nay" : n > 0 ? `Còn ${n} ngày là hết hạn` : `Đã quá hạn ${-n} ngày`;

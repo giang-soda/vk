@@ -1,12 +1,13 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { useCallback, useRef, useState } from "react";
 import {
-  type BaoLanh, type CauHinh, type TrangDanhSach, goi, hienNgay, hienSo, hienTyLe, homNay, kyQuy, useDinhDang, useTuTai,
+  type BaoLanh, type CauHinh, type DaChon, type DanhMuc, type TrangDanhSach, cachNgay, canhBaoHan, goi, hienNgay, hienSo, hienTyLe, homNay, kyQuy, tenDaChon, useDinhDang, useTuTai,
 } from "./api";
 import { HopThoai, Nut, ONgay } from "./chung";
 import { FormBaoLanh, banGhiMoi } from "./FormBaoLanh";
 
-type Kieu = "chu" | "ngay" | "so" | "co";
+/** "chon": giá trị lấy từ trang Danh mục. */
+type Kieu = "chu" | "ngay" | "so" | "co" | "chon";
 interface Cot {
   k: string;
   ten: string;
@@ -18,7 +19,7 @@ const COT: Cot[] = [
   { k: "so_hd", ten: "Số HĐ", kieu: "chu", rong: 170, lay: (b) => b.so_hd },
   { k: "khach_hang", ten: "Khách hàng", kieu: "chu", rong: 130, lay: (b) => b.khach_hang },
   { k: "du_an", ten: "Dự án", kieu: "chu", rong: 130, lay: (b) => b.du_an },
-  { k: "loai", ten: "Loại bảo lãnh", kieu: "chu", rong: 120, lay: (b) => b.loai_bao_lanh },
+  { k: "loai", ten: "Loại bảo lãnh", kieu: "chon", rong: 120, lay: (b) => tenDaChon(b, "loai_bao_lanh") },
   { k: "ngan_hang", ten: "Ngân hàng phát hành", kieu: "chu", rong: 130, lay: (b) => b.ngan_hang },
   { k: "so_thu", ten: "Số thư bảo lãnh", kieu: "chu", rong: 140, lay: (b) => b.so_thu },
   { k: "phat_hanh", ten: "Ngày phát hành", kieu: "ngay", rong: 110, lay: (b) => b.ngay_phat_hanh },
@@ -37,21 +38,24 @@ const NHOM: [string, Cot[]][] = [
   ["Thông tin thư bảo lãnh phát hành", COT.slice(3, 10)],
   ["Thông tin gia hạn", COT.slice(10, 13)],
 ];
-const COT_XOA: Cot = { k: "xoa_luc", ten: "Ngày xóa", kieu: "ngay", rong: 130, lay: (b) => b.xoa_luc && b.xoa_luc.slice(0, 10) };
+const COT_XOA: Cot = { k: "xoa_luc", ten: "Ngày giờ xóa", kieu: "ngay", rong: 150, lay: (b) => b.xoa_luc && b.xoa_luc.slice(0, 10) };
 /** Khớp với NGAY_GIU trong db.rs. */
 const NGAY_GIU = 30;
 const SO_DONG = 20;
 
-interface Loc { chu?: string; tu?: string; den?: string }
+/** `chon`: id các giá trị danh mục, 0 là chưa chọn. */
+interface Loc { chu?: string; tu?: string; den?: string; chon?: number[] }
+const dangLoc = (l: Loc) => !!(l.chu || l.tu || l.den || l.chon);
 interface Sap { k: string; giam: boolean }
 type Tab = "con" | "het" | "xoa";
 const TEN_TAB: Record<Tab, string> = { con: "HĐ còn hạn", het: "HĐ hết hạn", xoa: "Đã xóa" };
 
-function OLoc({ c, l, onDoi }: { c: Cot; l: Loc; onDoi: (l: Loc) => void }) {
+function OLoc({ c, l, chon, onDoi }: { c: Cot; l: Loc; chon: DaChon[]; onDoi: (l: Loc) => void }) {
   const k = useDinhDang();
   const [vt, setVt] = useState<{ left: number; top: number } | null>(null);
   if (c.kieu === "chu")
     return <input aria-label={`Lọc ${c.ten}`} placeholder="Lọc" value={l.chu ?? ""} onChange={(e) => onDoi({ chu: e.target.value })} />;
+  if (c.kieu === "chon") return <LocDanhMuc ten={c.ten} l={l} gia_tri={chon} onDoi={onDoi} />;
   if (c.kieu === "co")
     return (
       <select aria-label={`Lọc ${c.ten}`} value={l.chu ?? ""} onChange={(e) => onDoi({ chu: e.target.value })}>
@@ -114,13 +118,24 @@ function docCotAn(): Set<string> {
   }
 }
 
-function ChonCot({ an, onDoi }: { an: Set<string>; onDoi: (an: Set<string>) => void }) {
+/** Nút mở bảng tick, có ô "tất cả" để tick hết hoặc bỏ tick hết. */
+function BangTick(p: {
+  nhan: string;
+  chu: string;
+  className?: string;
+  tatCa: string;
+  muc: [string, string][];
+  chon: Set<string>;
+  onDoi: (chon: Set<string>) => void;
+}) {
   const [vt, setVt] = useState<{ left: number; top: number; maxHeight: number } | null>(null);
   const nut = useRef<HTMLButtonElement>(null);
-  const doi = (k: string, hien: boolean) => {
-    const s = new Set(an);
-    hien ? s.delete(k) : s.add(k);
-    onDoi(s);
+  const so = p.muc.filter(([k]) => p.chon.has(k)).length;
+  const het = so === p.muc.length;
+  const doi = (k: string, co: boolean) => {
+    const s = new Set(p.chon);
+    co ? s.add(k) : s.delete(k);
+    p.onDoi(s);
   };
   return (
     <div
@@ -132,40 +147,71 @@ function ChonCot({ an, onDoi }: { an: Set<string>; onDoi: (an: Set<string>) => v
     >
       <button
         ref={nut}
-        className="mo-cot"
+        className={`mo-cot ${p.className ?? ""}`}
+        aria-label={`${p.nhan}: ${p.chu}`}
         aria-expanded={!!vt}
         onClick={(e) => {
           const r = e.currentTarget.getBoundingClientRect();
-          setVt({ left: r.left, top: r.bottom + 4, maxHeight: window.innerHeight - r.bottom - 16 });
+          setVt({ left: Math.min(r.left, window.innerWidth - 240), top: r.bottom + 4, maxHeight: window.innerHeight - r.bottom - 16 });
         }}
       >
-        Cột hiển thị{an.size > 0 && ` (${COT.length - an.size}/${COT.length})`}
+        <span>{p.chu}</span>
         <svg width="10" height="6" viewBox="0 0 10 6" aria-hidden><path d="M1 1l4 4 4-4" /></svg>
       </button>
       {vt && (
         <>
           <div className="man" onClick={() => setVt(null)} />
-          <div className="bang-loc bang-cot" role="group" aria-label="Cột hiển thị" style={vt}>
+          <div className="bang-loc bang-cot" role="group" aria-label={p.nhan} style={vt}>
             <label className="tat-ca">
               <input
                 type="checkbox"
                 autoFocus
-                checked={!an.size}
-                ref={(e) => { if (e) e.indeterminate = an.size > 0 && an.size < COT.length; }}
-                onChange={() => onDoi(new Set(an.size ? [] : COT.map((c) => c.k)))}
+                checked={het}
+                ref={(e) => { if (e) e.indeterminate = so > 0 && !het; }}
+                onChange={() => p.onDoi(new Set(het ? [] : p.muc.map(([k]) => k)))}
               />
-              Tất cả các cột
+              {p.tatCa}
             </label>
-            {COT.map((c) => (
-              <label key={c.k}>
-                <input type="checkbox" checked={!an.has(c.k)} onChange={(e) => doi(c.k, e.target.checked)} />
-                {c.ten}
+            {p.muc.map(([k, ten]) => (
+              <label key={k}>
+                <input type="checkbox" checked={p.chon.has(k)} onChange={(e) => doi(k, e.target.checked)} />
+                {ten}
               </label>
             ))}
           </div>
         </>
       )}
     </div>
+  );
+}
+
+function ChonCot({ an, onDoi }: { an: Set<string>; onDoi: (an: Set<string>) => void }) {
+  return (
+    <BangTick
+      nhan="Cột hiển thị"
+      chu={`Cột hiển thị${an.size ? ` (${COT.length - an.size}/${COT.length})` : ""}`}
+      tatCa="Tất cả các cột"
+      muc={COT.map((c) => [c.k, c.ten])}
+      chon={new Set(COT.map((c) => c.k).filter((k) => !an.has(k)))}
+      onDoi={(hien) => onDoi(new Set(COT.map((c) => c.k).filter((k) => !hien.has(k))))}
+    />
+  );
+}
+
+/** Lọc theo danh mục: tick hết là không lọc, bỏ tick hết là không hiện thư nào. */
+function LocDanhMuc({ ten, l, gia_tri, onDoi }: { ten: string; l: Loc; gia_tri: DaChon[]; onDoi: (l: Loc) => void }) {
+  const muc: [string, string][] = [...gia_tri.map((x): [string, string] => [String(x.id), x.ten]), ["0", "(Chưa chọn)"]];
+  const tenChon = muc.filter(([k]) => l.chon?.includes(Number(k))).map(([, t]) => t);
+  return (
+    <BangTick
+      nhan={`Lọc ${ten}`}
+      chu={!l.chon ? "Tất cả" : tenChon.length === 1 ? tenChon[0] : tenChon.length ? `Đã chọn ${tenChon.length}` : "Không chọn"}
+      className={l.chon ? "loc-khoang co" : "loc-khoang"}
+      tatCa="Tất cả"
+      muc={muc}
+      chon={new Set(l.chon?.map(String) ?? muc.map(([k]) => k))}
+      onDoi={(s) => onDoi(s.size === muc.length ? {} : { chon: [...s].map(Number) })}
+    />
   );
 }
 
@@ -176,10 +222,9 @@ const DauTich = () => (
   </svg>
 );
 
-const cachNgay = (tu: string, den: string) => Math.round((Date.parse(den) - Date.parse(tu)) / 864e5);
 const tenNgan = (b: BaoLanh) => [b.khach_hang, b.du_an, b.so_thu || b.so_hd].filter(Boolean).join(" - ");
 
-interface KetQuaDoc { moi: BaoLanh[]; trung: string[]; loi: string[] }
+interface KetQuaDoc { moi: BaoLanh[]; trung: string[]; loi: string[]; gia_tri_moi: string[] }
 
 /** Dùng chung cho trang Danh sách và trang Đã xóa (`daXoa`). */
 export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHinh: () => void; bao: (s: string, loi?: boolean) => void }) {
@@ -192,6 +237,8 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
   const [sap, setSap] = useState<Sap | null>(null);
   const [trang, setTrang] = useState(1);
   const [soDong, setSoDong] = useState(SO_DONG);
+  /** Các loại bảo lãnh trong danh mục, để lọc. */
+  const [loai, setLoai] = useState<DaChon[]>([]);
   const [cotAn, setCotAn] = useState(docCotAn);
   const [danhDau, setDanhDau] = useState<Set<number>>(new Set());
   const [sua, setSua] = useState<BaoLanh | null>(null);
@@ -224,6 +271,10 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
     const n = ++lan.current;
     goi<TrangDanhSach>("danh_sach", { q: JSON.parse(khoa) }).then((r) => n === lan.current && setKq(r), loi);
     goi<typeof mailLoi>("mail_loi").then(setMailLoi, loi);
+    goi<DanhMuc[]>("ds_danh_muc", { dem: false }).then(
+      (ds) => setLoai(ds.find((d) => d.khoa === "loai_bao_lanh")?.gia_tri ?? []),
+      loi,
+    );
   }, [khoa]);
   useTuTai(tai);
 
@@ -235,7 +286,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
   const tong = kq?.tong ?? 0;
   const soTab = { con: kq?.con ?? 0, het: kq?.het ?? 0, xoa: kq?.xoa ?? 0 };
   const tatCa = soTab.con + soTab.het;
-  const coLoc = Object.values(loc).some((l) => l.chu || l.tu || l.den);
+  const coLoc = Object.values(loc).some(dangLoc);
   const boChon = () => setDanhDau(new Set());
   const datLai = () => {
     if (coLoc) boChon();
@@ -248,7 +299,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
     setCotAn(an);
     localStorage.setItem(KHOA_COT_AN, JSON.stringify([...an]));
     // Ẩn cột thì bỏ luôn lọc và sắp xếp của nó, để danh sách không bị lọc bởi ô không nhìn thấy.
-    const coLocAn = Object.entries(loc).some(([k, l]) => an.has(k) && (l.chu || l.tu || l.den));
+    const coLocAn = Object.entries(loc).some(([k, l]) => an.has(k) && dangLoc(l));
     if (coLocAn) {
       setLoc(Object.fromEntries(Object.entries(loc).filter(([k]) => !an.has(k))));
       boChon();
@@ -329,6 +380,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
 
   const o = (c: Cot, b: BaoLanh) => {
     const v = c.lay(b);
+    if (c.k === "xoa_luc") return `${hienNgay(v as string, k)} ${b.xoa_luc!.slice(11)}`;
     if (c.kieu === "ngay") return hienNgay(v as string | null, k);
     if (c.k === "ty_le") return hienTyLe(v as number);
     if (c.kieu === "so") return hienSo(v as number);
@@ -342,8 +394,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
       const n = NGAY_GIU - cachNgay(b.xoa_luc!.slice(0, 10), nay);
       return n > 0 ? `Tự xóa hẳn sau ${n} ngày` : "Tự xóa hẳn hôm nay";
     }
-    const n = cachNgay(nay, b.ngay_het_han);
-    return c.k === "het_han" && !daXoa && n >= 0 && n <= 7 ? (n ? `Còn ${n} ngày` : "Hôm nay") : "";
+    return c.k === "het_han" && !daXoa ? canhBaoHan(b.ngay_het_han) : "";
   };
   const tieuDe = (c: Cot, rowSpan?: number) => {
     const dang = sapNay.k === c.k;
@@ -432,12 +483,12 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
       )}
 
       <div className="cuon">
-        <table style={{ width: 40 + 50 + (daXoa ? 190 : 110) + cot.reduce((s, c) => s + c.rong, 0) }}>
+        <table style={{ width: 40 + 50 + (daXoa ? 236 : 110) + cot.reduce((s, c) => s + c.rong, 0) }}>
           <colgroup>
             <col style={{ width: 40 }} />
             <col style={{ width: 50 }} />
             {cot.map((c) => <col key={c.k} style={{ width: c.rong }} />)}
-            <col style={{ width: daXoa ? 190 : 110 }} />
+            <col style={{ width: daXoa ? 236 : 110 }} />
           </colgroup>
           <thead>
             <tr>
@@ -465,7 +516,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
               <th />
               {cot.map((c) => (
                 <th key={c.k}>
-                  <OLoc c={c} l={loc[c.k] ?? {}} onDoi={(l) => { setLoc((x) => ({ ...x, [c.k]: l })); setTrang(1); boChon(); }} />
+                  <OLoc c={c} chon={loai} l={loc[c.k] ?? {}} onDoi={(l) => { setLoc((x) => ({ ...x, [c.k]: l })); setTrang(1); boChon(); }} />
                 </th>
               ))}
               <th className="dinh" />
@@ -473,7 +524,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
           </thead>
           <tbody>
             {dong.map((b, i) => (
-              <tr key={b.id} className={danhDau.has(b.id) ? "da-chon" : ""} onDoubleClick={() => !daXoa && setSua(b)}>
+              <tr key={b.id} className={danhDau.has(b.id) ? "da-chon" : ""} onDoubleClick={() => setSua(b)}>
                 <td onDoubleClick={(e) => e.stopPropagation()}>
                   <input type="checkbox" aria-label={`Chọn hàng ${dau + i + 1}`} checked={danhDau.has(b.id)} onChange={(e) => chon([b], e.target.checked)} />
                 </td>
@@ -490,6 +541,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
                 <td className="dinh">
                   {daXoa ? (
                     <>
+                      <button className="nhe" onClick={() => setSua(b)}>Xem</button>
                       <button className="nhe" disabled={!!ban} onClick={() => khoiPhuc([b.id])}>Khôi phục</button>
                       <button className="nhe do" disabled={!!ban} onClick={() => setXoa({ ids: [b.id], mau: [b] })}>Xóa vĩnh viễn</button>
                     </>
@@ -592,6 +644,12 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
             <input type="checkbox" checked={macDinh} disabled={!!ban} onChange={(e) => setMacDinh(e.target.checked)} />
             Đặt mặc định 3 lần nhắc cho các dòng này
           </label>
+          {nhap.gia_tri_moi.length > 0 && (
+            <>
+              <p>{hienSo(nhap.gia_tri_moi.length)} giá trị chưa có, sẽ được thêm vào trang Danh mục:</p>
+              <DongFile ds={nhap.gia_tri_moi} />
+            </>
+          )}
           {nhap.loi.length > 0 && (
             <>
               <p className="loi">{hienSo(nhap.loi.length)} dòng lỗi, sẽ không được nhập:</p>

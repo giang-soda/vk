@@ -7,10 +7,12 @@ import { CuaSoNhac } from "./CuaSoNhac";
 import { DanhSach } from "./DanhSach";
 import { FormBaoLanh } from "./FormBaoLanh";
 import { TrangCauHinh } from "./TrangCauHinh";
+import { TrangDanhMuc } from "./TrangDanhMuc";
+import { TrangTroGiup } from "./TrangTroGiup";
 import "./styles.css";
 
 function App() {
-  const [trang, setTrang] = useState<"ds" | "xoa" | "ch">("ds");
+  const [trang, setTrang] = useState<"ds" | "xoa" | "dm" | "ch" | "tg">("ds");
   const [cauHinh, setCauHinh] = useState<CauHinh | null>(null);
   const [tin, setTin] = useState<{ s: string; loi: boolean } | null>(null);
   const bao = useCallback((s: string, loi = false) => setTin({ s, loi }), []);
@@ -25,16 +27,18 @@ function App() {
     return () => clearTimeout(h);
   }, [tin]);
 
-  // Bấm vào toast thì mở chi tiết bản ghi đó.
+  // Bấm vào toast hoặc "Xem chi tiết" ở cửa sổ nhắc thì mở chi tiết bản ghi đó.
   const [chiTiet, setChiTiet] = useState<BaoLanh | null>(null);
   useEffect(() => {
     const mo = async () => {
       try {
         const id = await goi<number | null>("lay_can_mo");
         if (id === null) return;
-        const [b] = await goi<BaoLanh[]>("theo_ids", { ids: [id], daxoa: false });
+        const tim = (daxoa: boolean) => goi<BaoLanh[]>("theo_ids", { ids: [id], daxoa });
+        // Thư đã xóa thì form tự chuyển sang chỉ xem.
+        const b = (await tim(false))[0] ?? (await tim(true))[0];
         if (b) setChiTiet(b);
-        else bao("Thư bảo lãnh trong thông báo này không còn trong danh sách, có thể đã bị xóa.", true);
+        else bao("Thư bảo lãnh trong thông báo này đã bị xóa vĩnh viễn.", true);
       } catch (e) {
         bao(String(e), true);
       }
@@ -64,11 +68,15 @@ function App() {
             </svg>
             Đã xóa
           </button>
+          <button aria-current={trang === "dm" ? "page" : undefined} onClick={() => moTrang("dm")}>Danh mục</button>
           <button aria-current={trang === "ch" ? "page" : undefined} onClick={() => moTrang("ch")}>Cấu hình</button>
+          <button aria-current={trang === "tg" ? "page" : undefined} onClick={() => moTrang("tg")}>Trợ giúp</button>
         </nav>
       </header>
       {trang === "xoa" && <DanhSach key="xoa" daXoa cauHinh={cauHinh} moCauHinh={() => moTrang("ch")} bao={bao} />}
       {trang === "ds" && <DanhSach key="ds" cauHinh={cauHinh} moCauHinh={() => moTrang("ch")} bao={bao} />}
+      {trang === "dm" && <TrangDanhMuc bao={bao} />}
+      {trang === "tg" && <TrangTroGiup />}
       {trang === "ch" && cauHinh && <TrangCauHinh cauHinh={cauHinh} onLuu={tai} bao={bao} />}
       {chiTiet && (
         <FormBaoLanh key={chiTiet.id} banDau={chiTiet} emailMacDinh={cauHinh?.email_nhan ?? []} onDong={() => setChiTiet(null)} />
