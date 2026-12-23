@@ -1,0 +1,186 @@
+//! Các lệnh giao diện gọi xuống.
+
+use crate::db::{self, bay_gio, BaoLanh, CauHinh, KetQua, MailLoi, NhacDenHan, TrangDanhSach, TruyVan};
+use crate::{excel, khoi_dong, lich, mail, Kho};
+use std::collections::{BTreeMap, HashSet};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+/// Báo giao diện tải lại và cho lịch quét ngay.
+fn da_doi(app: &AppHandle) {
+    let _ = app.emit("du-lieu-doi", ());
+    app.state::<lich::DanhThuc>().goi();
+    lich::hien_cua_so_nhac(app);
+}
+
+#[tauri::command(async)]
+pub fn danh_sach(kho: State<Kho>, q: TruyVan) -> KetQua<TrangDanhSach> {
+    db::trang_danh_sach(&kho.khoa(), &q, &bay_gio())
+}
+
+#[tauri::command(async)]
+pub fn loc_ids(kho: State<Kho>, q: TruyVan) -> KetQua<Vec<i64>> {
+    db::loc_ids(&kho.khoa(), &q, &bay_gio())
+}
+
+#[tauri::command(async)]
+pub fn theo_ids(kho: State<Kho>, ids: Vec<i64>, daxoa: bool) -> KetQua<Vec<BaoLanh>> {
+    db::theo_ids(&kho.khoa(), &ids, daxoa)
+}
+
+#[tauri::command(async)]
+pub fn goi_y(kho: State<Kho>) -> KetQua<BTreeMap<&'static str, Vec<String>>> {
+    db::goi_y(&kho.khoa())
+}
+
+#[tauri::command(async)]
+pub fn luu_bao_lanh(app: AppHandle, kho: State<Kho>, b: BaoLanh) -> KetQua<i64> {
+    let id = db::luu(&mut kho.khoa(), &b, &bay_gio())?;
+    da_doi(&app);
+    Ok(id)
+}
+
+#[tauri::command(async)]
+pub fn xoa_bao_lanh(app: AppHandle, kho: State<Kho>, ids: Vec<i64>) -> KetQua<usize> {
+    let n = db::xoa(&mut kho.khoa(), &ids, &bay_gio())?;
+    da_doi(&app);
+    Ok(n)
+}
+
+#[tauri::command(async)]
+pub fn khoi_phuc(app: AppHandle, kho: State<Kho>, ids: Vec<i64>) -> KetQua<usize> {
+    let n = db::khoi_phuc(&mut kho.khoa(), &ids, &bay_gio())?;
+    da_doi(&app);
+    Ok(n)
+}
+
+#[tauri::command(async)]
+pub fn xoa_vinh_vien(app: AppHandle, kho: State<Kho>, ids: Vec<i64>) -> KetQua<usize> {
+    let n = db::xoa_vinh_vien(&mut kho.khoa(), &ids)?;
+    da_doi(&app);
+    Ok(n)
+}
+
+/// Bản ghi cần mở do người dùng bấm toast; mỗi lần bấm chỉ trả về một lần.
+#[tauri::command(async)]
+pub fn lay_can_mo(cho: State<crate::CanMo>) -> Option<i64> {
+    cho.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+#[tauri::command(async)]
+pub fn nhac_dang_hien(kho: State<Kho>) -> KetQua<Vec<NhacDenHan>> {
+    db::dialog_dang_hien(&kho.khoa(), &bay_gio())
+}
+
+#[tauri::command(async)]
+pub fn da_xem(app: AppHandle, kho: State<Kho>, ids: Vec<i64>) -> KetQua<()> {
+    db::da_xem(&kho.khoa(), &ids)?;
+    da_doi(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn nhac_lai(app: AppHandle, kho: State<Kho>, ids: Vec<i64>, luc: String) -> KetQua<()> {
+    db::nhac_lai(&kho.khoa(), &ids, &luc)?;
+    da_doi(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn mail_loi(kho: State<Kho>) -> KetQua<MailLoi> {
+    db::mail_loi(&kho.khoa())
+}
+
+#[tauri::command(async)]
+pub fn gui_lai_mail(app: AppHandle, kho: State<Kho>) -> KetQua<()> {
+    db::mail_thu_lai_ngay(&kho.khoa())?;
+    da_doi(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn doc_cau_hinh(kho: State<Kho>) -> KetQua<CauHinh> {
+    let mut h = db::doc_cau_hinh(&kho.khoa())?;
+    h.co_mat_khau = mail::co_mat_khau();
+    h.tu_khoi_dong = h.tu_khoi_dong && !khoi_dong::bi_task_manager_tat();
+    Ok(h)
+}
+
+/// `matkhau` rỗng nghĩa là giữ mật khẩu đã lưu.
+#[tauri::command(async)]
+pub fn luu_cau_hinh(app: AppHandle, kho: State<Kho>, mut h: CauHinh, matkhau: String) -> KetQua<()> {
+    h.smtp_host = h.smtp_host.trim().into();
+    h.email_gui = h.email_gui.trim().into();
+    if h.smtp_host.is_empty() {
+        return Err("Chưa nhập máy chủ SMTP".into());
+    }
+    if !h.email_gui.is_empty() {
+        mail::kiem_tra_email(&h.email_gui)?;
+    }
+    for e in &h.email_nhan {
+        mail::kiem_tra_email(e)?;
+    }
+    if !matkhau.trim().is_empty() {
+        mail::luu_mat_khau(&matkhau)?;
+    }
+    khoi_dong::dat(h.tu_khoi_dong, true)?;
+    {
+        let c = kho.khoa();
+        db::ghi_cau_hinh(&c, &h)?;
+        db::mail_thu_lai_ngay(&c)?;
+    }
+    da_doi(&app);
+    crate::dat_tu_mo_lai(&app)
+}
+
+#[tauri::command(async)]
+pub fn gui_mail_thu(kho: State<Kho>) -> KetQua<String> {
+    let h = db::doc_cau_hinh(&kho.khoa())?;
+    let chu = "Đây là email thử. Cấu hình gửi mail của Soda - Sổ theo dõi thư bảo lãnh đang hoạt động.";
+    mail::gui(&h, &h.email_nhan, "[Nhắc bảo lãnh] Email thử", chu.into(), format!("<p>{chu}</p>"))?;
+    Ok(h.email_nhan.join(", "))
+}
+
+#[tauri::command(async)]
+pub fn doc_excel(kho: State<Kho>, path: String) -> KetQua<excel::KetQuaDoc> {
+    let (da_co, dd) = {
+        let c = kho.khoa();
+        (db::danh_sach(&c)?, db::doc_cau_hinh(&c)?.dinh_dang_ngay)
+    };
+    excel::doc(&path, &da_co, &dd)
+}
+
+#[tauri::command(async)]
+pub fn nhap_excel(app: AppHandle, kho: State<Kho>, mut ds: Vec<BaoLanh>, macdinh: bool) -> KetQua<usize> {
+    for b in &mut ds {
+        b.id = 0;
+        if macdinh {
+            b.nhac.extend(db::lich_mac_dinh(&b.ngay_het_han)?);
+        }
+    }
+    let n = db::luu_nhieu(&mut kho.khoa(), &ds, &bay_gio())?;
+    da_doi(&app);
+    Ok(n)
+}
+
+/// `phamvi`: "tat_ca", "con", "het" hoặc "chon" (chỉ các bản ghi trong `ids`).
+#[tauri::command(async)]
+pub fn xuat_excel(kho: State<Kho>, path: String, phamvi: String, ids: Vec<i64>) -> KetQua<usize> {
+    let (mut ds, dd) = {
+        let c = kho.khoa();
+        (db::danh_sach(&c)?, db::doc_cau_hinh(&c)?.dinh_dang_ngay)
+    };
+    let ids: HashSet<i64> = ids.into_iter().collect();
+    let nay = bay_gio()[..10].to_string();
+    ds.retain(|b| match phamvi.as_str() {
+        "tat_ca" => true,
+        "con" => b.ngay_het_han >= nay,
+        "het" => b.ngay_het_han < nay,
+        _ => ids.contains(&b.id),
+    });
+    // Cùng thứ tự với giao diện: còn hạn trước, rồi tới các thư vừa hết hạn.
+    let (mut ds, mut het): (Vec<_>, Vec<_>) = ds.into_iter().partition(|b| b.ngay_het_han >= nay);
+    het.sort_by(|a, b| b.ngay_het_han.cmp(&a.ngay_het_han));
+    ds.extend(het);
+    excel::xuat(&path, &ds, &dd)?;
+    Ok(ds.len())
+}

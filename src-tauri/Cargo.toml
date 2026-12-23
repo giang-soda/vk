@@ -1,0 +1,36 @@
+[package]
+name = "thongbaobaolanh"
+version = "1.0.0"
+description = "Sổ theo dõi và nhắc hạn thư bảo lãnh"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+chrono = "0.4"
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "native-tls"] }
+keyring = { version = "3", features = ["windows-native"] }
+calamine = { version = "0.30", features = ["dates"] }
+rust_xlsxwriter = "0.90"
+unicode-normalization = "0.1"
+winreg = "0.55"
+windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }
+
+# Không sinh debug info để tiết kiệm ổ đĩa.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"

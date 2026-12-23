@@ -1,0 +1,528 @@
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { useCallback, useRef, useState } from "react";
+import {
+  type BaoLanh, type CauHinh, type TrangDanhSach, goi, hienNgay, hienSo, hienTyLe, homNay, kyQuy, useDinhDang, useTuTai,
+} from "./api";
+import { HopThoai, Nut, ONgay } from "./chung";
+import { FormBaoLanh, banGhiMoi } from "./FormBaoLanh";
+
+type Kieu = "chu" | "ngay" | "so" | "co";
+interface Cot {
+  k: string;
+  ten: string;
+  kieu: Kieu;
+  rong: number;
+  lay: (b: BaoLanh) => string | number | boolean | null;
+}
+const COT: Cot[] = [
+  { k: "so_hd", ten: "Số HĐ", kieu: "chu", rong: 170, lay: (b) => b.so_hd },
+  { k: "khach_hang", ten: "Khách hàng", kieu: "chu", rong: 130, lay: (b) => b.khach_hang },
+  { k: "du_an", ten: "Dự án", kieu: "chu", rong: 130, lay: (b) => b.du_an },
+  { k: "loai", ten: "Loại bảo lãnh", kieu: "chu", rong: 120, lay: (b) => b.loai_bao_lanh },
+  { k: "ngan_hang", ten: "Ngân hàng phát hành", kieu: "chu", rong: 130, lay: (b) => b.ngan_hang },
+  { k: "so_thu", ten: "Số thư bảo lãnh", kieu: "chu", rong: 140, lay: (b) => b.so_thu },
+  { k: "phat_hanh", ten: "Ngày phát hành", kieu: "ngay", rong: 110, lay: (b) => b.ngay_phat_hanh },
+  { k: "gia_tri", ten: "Giá trị", kieu: "so", rong: 130, lay: (b) => b.gia_tri },
+  { k: "ty_le", ten: "Tỷ lệ ký quỹ", kieu: "so", rong: 90, lay: (b) => b.ty_le_ky_quy },
+  { k: "ky_quy", ten: "Số tiền ký quỹ", kieu: "so", rong: 120, lay: kyQuy },
+  { k: "het_han", ten: "Ngày hết hạn", kieu: "ngay", rong: 110, lay: (b) => b.ngay_het_han },
+  { k: "gia_han", ten: "Có phải gia hạn không", kieu: "co", rong: 100, lay: (b) => b.can_gia_han },
+  { k: "nhac", ten: "Ngày nhắc gia hạn", kieu: "ngay", rong: 110, lay: (b) => b.ngay_nhac_gia_han },
+  { k: "ghi_chu", ten: "Ghi chú", kieu: "chu", rong: 200, lay: (b) => b.ghi_chu },
+];
+
+const COT_XOA: Cot = { k: "xoa_luc", ten: "Ngày xóa", kieu: "ngay", rong: 130, lay: (b) => b.xoa_luc && b.xoa_luc.slice(0, 10) };
+/** Khớp với NGAY_GIU trong db.rs. */
+const NGAY_GIU = 30;
+const SO_DONG = 20;
+
+interface Loc { chu?: string; tu?: string; den?: string }
+interface Sap { k: string; giam: boolean }
+type Tab = "con" | "het" | "xoa";
+const TEN_TAB: Record<Tab, string> = { con: "HĐ còn hạn", het: "HĐ hết hạn", xoa: "Đã xóa" };
+
+function OLoc({ c, l, onDoi }: { c: Cot; l: Loc; onDoi: (l: Loc) => void }) {
+  const k = useDinhDang();
+  const [vt, setVt] = useState<{ left: number; top: number } | null>(null);
+  if (c.kieu === "chu")
+    return <input aria-label={`Lọc ${c.ten}`} placeholder="Lọc" value={l.chu ?? ""} onChange={(e) => onDoi({ chu: e.target.value })} />;
+  if (c.kieu === "co")
+    return (
+      <select aria-label={`Lọc ${c.ten}`} value={l.chu ?? ""} onChange={(e) => onDoi({ chu: e.target.value })}>
+        <option value="">Tất cả</option>
+        <option value="co">Có</option>
+        <option value="khong">Không</option>
+      </select>
+    );
+  const hien = (s: string) => (c.kieu === "ngay" ? hienNgay(s, k) : hienSo(Number(s)));
+  const co = l.tu || l.den;
+  const oSo = (phia: "tu" | "den") => (
+    <input
+      className="so"
+      inputMode="decimal"
+      value={l[phia] ? (l[phia]!.includes(".") ? l[phia] : hienSo(Number(l[phia]))) : ""}
+      onChange={(e) => onDoi({ ...l, [phia]: e.target.value.replace(/[^\d.]/g, "").replace(/(\..*)\./g, "$1") })}
+    />
+  );
+  return (
+    <>
+      <button
+        className={co ? "loc-khoang co" : "loc-khoang"}
+        aria-label={`Lọc ${c.ten}`}
+        onClick={(e) => {
+          const r = e.currentTarget.getBoundingClientRect();
+          setVt({ left: Math.min(r.left, window.innerWidth - 250), top: r.bottom + 4 });
+        }}
+      >
+        {co ? `${l.tu ? hien(l.tu) : "…"} – ${l.den ? hien(l.den) : "…"}` : "Từ – đến"}
+      </button>
+      {vt && (
+        <>
+          <div className="man" onClick={() => setVt(null)} />
+          <div className="bang-loc" style={vt} onKeyDown={(e) => (e.key === "Escape" || e.key === "Enter") && setVt(null)}>
+            {(["tu", "den"] as const).map((phia) => (
+              <label key={phia}>
+                {phia === "tu" ? "Từ" : "Đến"}
+                {c.kieu === "ngay" ? <ONgay giaTri={l[phia] || null} onDoi={(d) => onDoi({ ...l, [phia]: d ?? "" })} /> : oSo(phia)}
+              </label>
+            ))}
+            <div className="hang cuoi">
+              <button onClick={() => { onDoi({}); setVt(null); }}>Bỏ lọc</button>
+              <button className="chinh" onClick={() => setVt(null)}>Xong</button>
+            </div>
+          </div>
+        </>
+      )}
+    </>
+  );
+}
+
+const DauTich = () => (
+  <svg className="tich" role="img" aria-label="Có" width="20" height="20" viewBox="0 0 20 20">
+    <circle cx="10" cy="10" r="9" />
+    <path d="M6 10.4l2.7 2.7L14 7.6" />
+  </svg>
+);
+
+const cachNgay = (tu: string, den: string) => Math.round((Date.parse(den) - Date.parse(tu)) / 864e5);
+const tenNgan = (b: BaoLanh) => [b.khach_hang, b.du_an, b.so_thu || b.so_hd].filter(Boolean).join(" - ");
+
+interface KetQuaDoc { moi: BaoLanh[]; trung: string[]; loi: string[] }
+
+/** Dùng chung cho trang Danh sách và trang Đã xóa (`daXoa`). */
+export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHinh: () => void; bao: (s: string, loi?: boolean) => void }) {
+  const k = useDinhDang();
+  const [kq, setKq] = useState<TrangDanhSach | null>(null);
+  const [mailLoi, setMailLoi] = useState({ so_luong: 0, ly_do: null as string | null });
+  const [tab, setTab] = useState<Tab>(p.daXoa ? "xoa" : "con");
+  const [loc, setLoc] = useState<Record<string, Loc>>({});
+  /** null là thứ tự mặc định của trang. */
+  const [sap, setSap] = useState<Sap | null>(null);
+  const [trang, setTrang] = useState(1);
+  const [soDong, setSoDong] = useState(SO_DONG);
+  const [danhDau, setDanhDau] = useState<Set<number>>(new Set());
+  const [sua, setSua] = useState<BaoLanh | null>(null);
+  const [xoa, setXoa] = useState<{ ids: number[]; mau: BaoLanh[] } | null>(null);
+  const [nhap, setNhap] = useState<KetQuaDoc | null>(null);
+  const [macDinh, setMacDinh] = useState(true);
+  const [xuat, setXuat] = useState(false);
+  /** Việc đang xử lý, để khóa nút và hiện vòng xoay. */
+  const [ban, setBan] = useState<"" | "nhap" | "xuat" | "xoa" | "khoi_phuc">("");
+  /** Lỗi hiện trong hộp thoại đang mở. */
+  const [loiHop, setLoiHop] = useState("");
+
+  const loi = (e: unknown) => p.bao(String(e), true);
+  const lam = async (viec: Exclude<typeof ban, "">, f: () => Promise<void>, khiLoi: (e: string) => void = loi) => {
+    setBan(viec);
+    setLoiHop("");
+    try {
+      await f();
+    } catch (e) {
+      khiLoi(String(e));
+    }
+    setBan("");
+  };
+
+  const q = { tab, loc, sap: sap?.k ?? "", giam: sap?.giam ?? false, trang, so_dong: soDong };
+  const khoa = JSON.stringify(q);
+  const lan = useRef(0);
+  const tai = useCallback(() => {
+    // Gõ lọc nhanh thì kết quả cũ có thể về sau, chỉ nhận kết quả của lần gọi cuối.
+    const n = ++lan.current;
+    goi<TrangDanhSach>("danh_sach", { q: JSON.parse(khoa) }).then((r) => n === lan.current && setKq(r), loi);
+    goi<typeof mailLoi>("mail_loi").then(setMailLoi, loi);
+  }, [khoa]);
+  useTuTai(tai);
+
+  const nay = homNay();
+  const daXoa = tab === "xoa";
+  const cot = daXoa ? [COT_XOA, ...COT] : COT;
+  const dong = kq?.dong ?? [];
+  const tong = kq?.tong ?? 0;
+  const soTab = { con: kq?.con ?? 0, het: kq?.het ?? 0, xoa: kq?.xoa ?? 0 };
+  const tatCa = soTab.con + soTab.het;
+  const coLoc = Object.values(loc).some((l) => l.chu || l.tu || l.den);
+  const boChon = () => setDanhDau(new Set());
+  const datLai = () => {
+    if (coLoc) boChon();
+    setLoc({});
+    setSap(null);
+    setSoDong(SO_DONG);
+    setTrang(1);
+  };
+  const doiTab = (x: Tab) => {
+    if (x === tab) return;
+    setTab(x);
+    setTrang(1);
+    boChon();
+    setKq((c) => c && { ...c, dong: [], tong: 0, trang: 1 });
+  };
+  const sapMacDinh: Sap = { k: daXoa ? "xoa_luc" : "het_han", giam: tab !== "con" };
+  const sapNay = sap ?? sapMacDinh;
+  const doiSap = (c: Cot) => {
+    // Bấm lần lượt: tăng dần, giảm dần, rồi về mặc định.
+    // Cột mặc định thì chỉ đổi qua lại hai chiều.
+    const moi: Sap = { k: c.k, giam: sapNay.k === c.k && !sapNay.giam };
+    const veMacDinh = sapNay.k === c.k && sapNay.giam && c.k !== sapMacDinh.k;
+    setSap(veMacDinh || (moi.k === sapMacDinh.k && moi.giam === sapMacDinh.giam) ? null : moi);
+    setTrang(1);
+  };
+  const soTrang = Math.max(1, Math.ceil(tong / soDong));
+  const t = kq?.trang ?? 1;
+  const dau = (t - 1) * soDong;
+  const caTrang = dong.length > 0 && dong.every((b) => danhDau.has(b.id));
+  const chon = (ds: BaoLanh[], co: boolean) =>
+    setDanhDau((c) => {
+      const s = new Set(c);
+      for (const b of ds) co ? s.add(b.id) : s.delete(b.id);
+      return s;
+    });
+  const chuaCauHinh = p.cauHinh && (!p.cauHinh.email_gui || !p.cauHinh.co_mat_khau || !p.cauHinh.email_nhan.length);
+
+  const chonFile = async () => {
+    const path = await open({ title: "Chọn file Excel", filters: [{ name: "Excel", extensions: ["xlsx", "xls", "xlsm"] }] }).catch(loi);
+    if (path) lam("nhap", async () => setNhap(await goi<KetQuaDoc>("doc_excel", { path })));
+  };
+  const xacNhanNhap = () =>
+    lam("nhap", async () => {
+      const n = await goi<number>("nhap_excel", { ds: nhap!.moi, macdinh: macDinh });
+      setNhap(null);
+      p.bao(`Đã nhập ${hienSo(n)} thư bảo lãnh`);
+    }, setLoiHop);
+  const luuFile = async (phamvi: "tat_ca" | "con" | "het" | "chon") => {
+    setXuat(false);
+    const path = await save({
+      title: "Lưu file Excel",
+      defaultPath: `So theo doi thu bao lanh ${nay}.xlsx`,
+      filters: [{ name: "Excel", extensions: ["xlsx"] }],
+    }).catch(loi);
+    if (path)
+      lam("xuat", async () => {
+        const n = await goi<number>("xuat_excel", { path, phamvi, ids: phamvi === "chon" ? [...danhDau] : [] });
+        p.bao(`Đã xuất ${hienSo(n)} dòng ra ${path}`);
+      });
+  };
+  const hoiXoa = (ids: number[]) => {
+    setLoiHop("");
+    goi<BaoLanh[]>("theo_ids", { ids: ids.slice(0, 20), daxoa: daXoa }).then((mau) => setXoa({ ids, mau }), loi);
+  };
+  const xacNhanXoa = () =>
+    lam("xoa", async () => {
+      const n = await goi<number>(daXoa ? "xoa_vinh_vien" : "xoa_bao_lanh", { ids: xoa!.ids });
+      boChon();
+      setXoa(null);
+      p.bao(daXoa ? `Đã xóa vĩnh viễn ${hienSo(n)} thư bảo lãnh` : `Đã xóa ${hienSo(n)} thư bảo lãnh`);
+    }, setLoiHop);
+  const khoiPhuc = (ids: number[]) =>
+    lam("khoi_phuc", async () => {
+      const n = await goi<number>("khoi_phuc", { ids });
+      boChon();
+      p.bao(`Đã khôi phục ${hienSo(n)} thư bảo lãnh`);
+    });
+
+  const o = (c: Cot, b: BaoLanh) => {
+    const v = c.lay(b);
+    if (c.kieu === "ngay") return hienNgay(v as string | null, k);
+    if (c.k === "ty_le") return hienTyLe(v as number);
+    if (c.kieu === "so") return hienSo(v as number);
+    if (c.kieu === "co") return v ? <DauTich /> : "";
+    return v;
+  };
+  const chuThich = (c: Cot, b: BaoLanh) => {
+    if (c.k === "xoa_luc") {
+      const n = NGAY_GIU - cachNgay(b.xoa_luc!.slice(0, 10), nay);
+      return n > 0 ? `Tự xóa hẳn sau ${n} ngày` : "Tự xóa hẳn hôm nay";
+    }
+    const n = cachNgay(nay, b.ngay_het_han);
+    return c.k === "het_han" && !daXoa && n >= 0 && n <= 7 ? (n ? `Còn ${n} ngày` : "Hôm nay") : "";
+  };
+  const tieuDe = (c: Cot, rowSpan?: number) => {
+    const dang = sapNay.k === c.k;
+    return (
+      <th key={c.k} rowSpan={rowSpan} aria-sort={dang ? (sapNay.giam ? "descending" : "ascending") : undefined}>
+        <button className={dang ? "sap dang-sap" : "sap"} title={`Sắp xếp theo ${c.ten}`} onClick={() => doiSap(c)}>
+          {c.ten}
+          <svg width="9" height="14" viewBox="0 0 9 14" aria-hidden>
+            <path className={dang && !sapNay.giam ? "bat" : ""} d="M4.5 1L8 5.5H1z" />
+            <path className={dang && sapNay.giam ? "bat" : ""} d="M4.5 13L1 8.5h7z" />
+          </svg>
+        </button>
+      </th>
+    );
+  };
+
+  return (
+    <main className={daXoa ? "ds da-xoa" : "ds"}>
+      {chuaCauHinh && !daXoa && (
+        <div className="bang-tin">
+          Chưa cấu hình đủ email nên thông báo chỉ hiện trên máy này.
+          <button onClick={p.moCauHinh}>Mở Cấu hình</button>
+        </div>
+      )}
+      {!chuaCauHinh && !daXoa && mailLoi.so_luong > 0 && (
+        <div className="bang-tin do" role="alert">
+          <span>{mailLoi.so_luong} email nhắc chưa gửi được, ứng dụng sẽ tự gửi lại. {mailLoi.ly_do}</span>
+          <button onClick={() => goi("gui_lai_mail").catch(loi)}>Gửi lại ngay</button>
+        </div>
+      )}
+
+      <div className="thanh">
+        {daXoa ? (
+          <h2>Thư bảo lãnh đã xóa <span>{hienSo(soTab.xoa)}</span></h2>
+        ) : (
+          <div className="tab" role="tablist">
+            {(["con", "het"] as const).map((x) => (
+              <button key={x} role="tab" aria-selected={tab === x} onClick={() => doiTab(x)}>
+                {TEN_TAB[x]} <span>{hienSo(soTab[x])}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {(coLoc || sap || soDong !== SO_DONG || t > 1) && (
+          <button title={`Bỏ mọi bộ lọc và sắp xếp, về trang 1 và ${SO_DONG} dòng mỗi trang`} onClick={datLai}>Đặt lại bộ lọc</button>
+        )}
+        <span className="gian" />
+        {daXoa ? (
+          <>
+            <Nut dang={ban === "khoi_phuc"} disabled={!danhDau.size || !!ban} onClick={() => khoiPhuc([...danhDau])}>
+              Khôi phục đã chọn{danhDau.size > 0 && ` (${hienSo(danhDau.size)})`}
+            </Nut>
+            <Nut className="do" disabled={!danhDau.size || !!ban} onClick={() => hoiXoa([...danhDau])}>
+              Xóa vĩnh viễn{danhDau.size > 0 && ` (${hienSo(danhDau.size)})`}
+            </Nut>
+          </>
+        ) : (
+          <>
+            <Nut className="do" disabled={!danhDau.size || !!ban} onClick={() => hoiXoa([...danhDau])}>
+              Xóa đã chọn{danhDau.size > 0 && ` (${hienSo(danhDau.size)})`}
+            </Nut>
+            <Nut dang={ban === "nhap"} disabled={!!ban} onClick={chonFile}>{ban === "nhap" ? "Đang nhập…" : "Nhập Excel"}</Nut>
+            <Nut dang={ban === "xuat"} disabled={!!ban || !tatCa} onClick={() => setXuat(true)}>{ban === "xuat" ? "Đang xuất…" : "Xuất Excel"}</Nut>
+            <button className="chinh" onClick={() => setSua(banGhiMoi())}>Thêm thư bảo lãnh</button>
+          </>
+        )}
+      </div>
+
+      {daXoa && (
+        <p className="ghi-chu-xoa">
+          Các thư đã xóa không còn được nhắc hạn. Mỗi thư được giữ {NGAY_GIU} ngày để khôi phục, sau đó tự xóa vĩnh viễn.
+        </p>
+      )}
+
+      {danhDau.size > 0 && (
+        <div className="hang">
+          <span>Đang chọn {hienSo(danhDau.size)} hàng.</span>
+          {caTrang && danhDau.size < tong && (
+            <button className="nhe" onClick={() => goi<number[]>("loc_ids", { q }).then((ids) => setDanhDau(new Set(ids)), loi)}>
+              Chọn tất cả {hienSo(tong)} hàng{coLoc ? " khớp bộ lọc" : daXoa ? "" : " trong tab"}
+            </button>
+          )}
+          <button className="nhe" onClick={boChon}>Bỏ chọn</button>
+        </div>
+      )}
+
+      <div className="cuon">
+        <table style={{ width: 40 + 50 + (daXoa ? 190 : 110) + cot.reduce((s, c) => s + c.rong, 0) }}>
+          <colgroup>
+            <col style={{ width: 40 }} />
+            <col style={{ width: 50 }} />
+            {cot.map((c) => <col key={c.k} style={{ width: c.rong }} />)}
+            <col style={{ width: daXoa ? 190 : 110 }} />
+          </colgroup>
+          <thead>
+            <tr>
+              <th rowSpan={2}>
+                <input
+                  type="checkbox"
+                  aria-label="Chọn tất cả hàng trong trang"
+                  checked={caTrang}
+                  ref={(e) => { if (e) e.indeterminate = !caTrang && dong.some((b) => danhDau.has(b.id)); }}
+                  onChange={(e) => chon(dong, e.target.checked)}
+                />
+              </th>
+              <th rowSpan={2}>STT</th>
+              {daXoa && tieuDe(COT_XOA, 2)}
+              <th colSpan={3}>Thông tin HĐ làm bảo lãnh</th>
+              <th colSpan={7}>Thông tin thư bảo lãnh phát hành</th>
+              <th colSpan={3}>Thông tin gia hạn</th>
+              {tieuDe(COT[COT.length - 1], 2)}
+              <th rowSpan={2} className="dinh">Thao tác</th>
+            </tr>
+            <tr>{COT.slice(0, -1).map((c) => tieuDe(c))}</tr>
+            <tr className="loc">
+              <th />
+              <th />
+              {cot.map((c) => (
+                <th key={c.k}>
+                  <OLoc c={c} l={loc[c.k] ?? {}} onDoi={(l) => { setLoc((x) => ({ ...x, [c.k]: l })); setTrang(1); boChon(); }} />
+                </th>
+              ))}
+              <th className="dinh" />
+            </tr>
+          </thead>
+          <tbody>
+            {dong.map((b, i) => (
+              <tr key={b.id} className={danhDau.has(b.id) ? "da-chon" : ""} onDoubleClick={() => !daXoa && setSua(b)}>
+                <td onDoubleClick={(e) => e.stopPropagation()}>
+                  <input type="checkbox" aria-label={`Chọn hàng ${dau + i + 1}`} checked={danhDau.has(b.id)} onChange={(e) => chon([b], e.target.checked)} />
+                </td>
+                <td>{dau + i + 1}</td>
+                {cot.map((c) => {
+                  const ct = chuThich(c, b);
+                  return (
+                    <td key={c.k} className={c.k === "ghi_chu" ? "trai" : c.k === "gia_tri" || c.k === "ky_quy" ? "phai" : ""}>
+                      {o(c, b)}
+                      {ct && <em>{ct}</em>}
+                    </td>
+                  );
+                })}
+                <td className="dinh">
+                  {daXoa ? (
+                    <>
+                      <button className="nhe" disabled={!!ban} onClick={() => khoiPhuc([b.id])}>Khôi phục</button>
+                      <button className="nhe do" disabled={!!ban} onClick={() => setXoa({ ids: [b.id], mau: [b] })}>Xóa vĩnh viễn</button>
+                    </>
+                  ) : (
+                    <>
+                      <button className="nhe" onClick={() => setSua(b)}>Sửa</button>
+                      <button className="nhe do" disabled={!!ban} onClick={() => { setLoiHop(""); setXoa({ ids: [b.id], mau: [b] }); }}>Xóa</button>
+                    </>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!kq && <p className="trong">Đang tải…</p>}
+        {kq && !tong && (coLoc || !soTab[tab]) && (
+          <p className="trong">
+            {coLoc ? "Không có thư bảo lãnh nào khớp bộ lọc."
+              : daXoa ? "Chưa có thư bảo lãnh nào bị xóa."
+              : tab === "het" ? "Chưa có thư bảo lãnh nào hết hạn."
+              : "Chưa có thư bảo lãnh nào còn hạn. Thêm mới hoặc nhập từ file Excel đang dùng."}
+          </p>
+        )}
+      </div>
+
+      <div className="phan-trang">
+        <span>{tong ? `${hienSo(dau + 1)}–${hienSo(Math.min(dau + soDong, tong))} trong ${hienSo(tong)} dòng` : "0 dòng"}</span>
+        <span className="gian" />
+        <label>
+          Số dòng mỗi trang{" "}
+          <select value={soDong} onChange={(e) => { setSoDong(+e.target.value); setTrang(1); }}>
+            {[10, 20, 50, 100, 200].map((n) => <option key={n}>{n}</option>)}
+          </select>
+        </label>
+        <button disabled={t <= 1} onClick={() => setTrang(t - 1)}>Trước</button>
+        <span>Trang {hienSo(t)} / {hienSo(soTrang)}</span>
+        <button disabled={t >= soTrang} onClick={() => setTrang(t + 1)}>Sau</button>
+      </div>
+
+      {sua && <FormBaoLanh banDau={sua} emailMacDinh={p.cauHinh?.email_nhan ?? []} onDong={() => setSua(null)} />}
+
+      {xoa && (
+        <HopThoai
+          tieuDe={`Xóa ${daXoa ? "vĩnh viễn " : ""}${xoa.ids.length > 1 ? `${hienSo(xoa.ids.length)} ` : ""}thư bảo lãnh?`}
+          giuKhiEsc={!!ban}
+          onDong={() => setXoa(null)}
+          loi={loiHop}
+          nut={
+            <>
+              <button autoFocus disabled={!!ban} onClick={() => setXoa(null)}>Hủy</button>
+              <Nut className="nguy" dang={ban === "xoa"} onClick={xacNhanXoa}>
+                {ban === "xoa" ? "Đang xóa…" : daXoa ? "Xóa vĩnh viễn" : "Xóa"}
+              </Nut>
+            </>
+          }
+        >
+          <ul className={xoa.ids.length > 1 ? "ket-qua" : ""}>
+            {xoa.mau.map((b) => <li key={b.id}><b>{tenNgan(b)}</b></li>)}
+            {xoa.ids.length > xoa.mau.length && <li>và {hienSo(xoa.ids.length - xoa.mau.length)} thư khác</li>}
+          </ul>
+          <p>
+            {daXoa
+              ? "Không thể khôi phục sau khi xóa vĩnh viễn."
+              : `Sẽ ngừng nhắc hạn. Có thể khôi phục từ mục Đã xóa trong ${NGAY_GIU} ngày.`}
+          </p>
+        </HopThoai>
+      )}
+
+      {xuat && (
+        <HopThoai tieuDe="Xuất Excel" onDong={() => setXuat(false)} nut={<button onClick={() => setXuat(false)}>Hủy</button>}>
+          <div className="lua-chon">
+            <button onClick={() => luuFile("tat_ca")}>Tất cả, gồm còn hạn và hết hạn<span>{hienSo(tatCa)} dòng</span></button>
+            <button disabled={!soTab[tab]} onClick={() => luuFile(tab as "con" | "het")}>
+              Tất cả của tab {TEN_TAB[tab]}<span>{hienSo(soTab[tab])} dòng</span>
+            </button>
+            <button disabled={!danhDau.size} onClick={() => luuFile("chon")}>Các hàng đang chọn<span>{hienSo(danhDau.size)} dòng</span></button>
+          </div>
+          <small>File không gồm ghi chú và email nhận thêm.</small>
+        </HopThoai>
+      )}
+
+      {nhap && (
+        <HopThoai
+          tieuDe="Nhập từ Excel"
+          rong={560}
+          giuKhiEsc={!!ban}
+          onDong={() => setNhap(null)}
+          loi={loiHop}
+          nut={
+            <>
+              <button disabled={!!ban} onClick={() => setNhap(null)}>Hủy</button>
+              <Nut className="chinh" dang={ban === "nhap"} disabled={!nhap.moi.length} onClick={xacNhanNhap}>
+                {ban === "nhap" ? "Đang nhập…" : `Nhập ${hienSo(nhap.moi.length)} dòng`}
+              </Nut>
+            </>
+          }
+        >
+          <p>Đọc được <b>{hienSo(nhap.moi.length)}</b> thư bảo lãnh mới.</p>
+          <label className="chon">
+            <input type="checkbox" checked={macDinh} disabled={!!ban} onChange={(e) => setMacDinh(e.target.checked)} />
+            Đặt mặc định 3 lần nhắc cho các dòng này
+          </label>
+          {nhap.loi.length > 0 && (
+            <>
+              <p className="loi">{hienSo(nhap.loi.length)} dòng lỗi, sẽ không được nhập:</p>
+              <DongFile ds={nhap.loi} />
+            </>
+          )}
+          {nhap.trung.length > 0 && (
+            <>
+              <p>{hienSo(nhap.trung.length)} dòng đã có trong sổ (trùng số thư bảo lãnh), sẽ bỏ qua:</p>
+              <DongFile ds={nhap.trung} />
+            </>
+          )}
+        </HopThoai>
+      )}
+    </main>
+  );
+}
+
+/** Chỉ hiện 200 dòng đầu để file rất lớn không làm treo giao diện. */
+const DongFile = ({ ds }: { ds: string[] }) => (
+  <ul className="ket-qua">
+    {ds.slice(0, 200).map((s) => <li key={s}>{s}</li>)}
+    {ds.length > 200 && <li>và {hienSo(ds.length - 200)} dòng khác</li>}
+  </ul>
+);
