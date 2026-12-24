@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { type DanhMuc, type GiaTri, goi, hienSo, useTuTai } from "./api";
 import { HopThoai, Nut } from "./chung";
+import { NutIcon } from "./Icon";
 
 const KIEU = [
   { nhieu: false, ten: "Chọn một", mo: "Mỗi thư bảo lãnh chỉ có một giá trị" },
@@ -144,8 +145,8 @@ function ChiTiet({ d, bao }: { d: DanhMuc; bao: (s: string, loi?: boolean) => vo
             <li key={g.id}>
               <span>{g.ten}</span>
               <small>{dung(g)}</small>
-              <button className="nhe" aria-label={`Sửa ${g.ten}`} onClick={() => setSua({ id: g.id, ten: g.ten, loi: "" })}>Sửa</button>
-              <button className="nhe do" aria-label={`Xóa ${g.ten}`} onClick={() => setXoa({ g, loi: "" })}>Xóa</button>
+              <NutIcon icon="sua" ten="Sửa" nhan={`Sửa ${g.ten}`} onClick={() => setSua({ id: g.id, ten: g.ten, loi: "" })} />
+              <NutIcon icon="xoa" ten="Xóa" nhan={`Xóa ${g.ten}`} className="do" onClick={() => setXoa({ g, loi: "" })} />
             </li>
           ),
         )}
@@ -153,6 +154,7 @@ function ChiTiet({ d, bao }: { d: DanhMuc; bao: (s: string, loi?: boolean) => vo
 
       {xoa && (
         <HopThoai
+          nguy
           tieuDe="Xóa giá trị?"
           giuKhiEsc={ban}
           onDong={() => setXoa(null)}

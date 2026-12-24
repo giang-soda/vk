@@ -79,7 +79,7 @@ function App() {
       {trang === "tg" && <TrangTroGiup />}
       {trang === "ch" && cauHinh && <TrangCauHinh cauHinh={cauHinh} onLuu={tai} bao={bao} />}
       {chiTiet && (
-        <FormBaoLanh key={chiTiet.id} banDau={chiTiet} emailMacDinh={cauHinh?.email_nhan ?? []} onDong={() => setChiTiet(null)} />
+        <FormBaoLanh key={chiTiet.id} banDau={chiTiet} emailMacDinh={cauHinh?.email_nhan ?? []} bao={bao} onDong={() => setChiTiet(null)} />
       )}
       {tin && (
         <div className={tin.loi ? "tin do" : "tin"} role={tin.loi ? "alert" : "status"}>

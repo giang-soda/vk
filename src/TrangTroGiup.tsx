@@ -36,6 +36,7 @@ const NHOM: { ten: string; muc: [string, ReactNode][] }[] = [
     ten: "Danh sách và Đã xóa",
     muc: [
       ["Mở nhanh một thư bảo lãnh", "Bấm đúp vào dòng để sửa, ở trang Đã xóa là để xem. Ghi chú dài chỉ hiện 2 dòng, rê chuột vào để xem đủ."],
+      ["Tạo bản sao dùng khi nào?", "Khi thư mới gần giống thư đã có. Bản sao được lưu ngay kèm lịch nhắc rồi mở ra để sửa, nên nếu không cần nữa thì hãy bấm Xóa trong form. Bấm Hủy thì bản sao vẫn còn và vẫn được nhắc hạn."],
       ["Lọc có cần gõ dấu không?", "Không. Gõ “hoa binh” vẫn tìm được “Hòa Bình”, không phân biệt chữ hoa chữ thường."],
       ["Vì sao ẩn cột thì danh sách thay đổi?", "Ẩn một cột sẽ bỏ luôn lọc và sắp xếp của cột đó."],
       ["Ngày nhắc gia hạn lấy từ đâu?", "Là ngày của lần nhắc sắp tới trong lịch nhắc. Muốn đổi, hãy sửa lịch nhắc."],

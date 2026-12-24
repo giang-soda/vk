@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { type BaoLanh, type DanhMuc, type Nhac, canhBaoHan, doiLichTheoHan, goi, hienSo, hienTyLe, homNay, isoGio, kyQuy, lichMacDinh, ngayChu, nhacMoi } from "./api";
 import { HopThoai, LOI_FORM, ODanhMuc, OEmail, OGio, ONgay, Truong, toiOSai } from "./chung";
+import { HopXoa } from "./HopXoa";
 
 export const banGhiMoi = (): BaoLanh => ({
   id: 0, so_hd: "", khach_hang: "", du_an: "", danh_muc: {}, ngan_hang: "", so_thu: "",
@@ -39,7 +40,7 @@ let soKhoa = 0;
 const dong = (n: Nhac): Dong => ({ ...n, khoa: ++soKhoa });
 
 /** Thêm và sửa. Thư đã xóa (có `xoa_luc`) thì chỉ xem. */
-export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong: () => void }) {
+export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; bao: (s: string) => void; onDong: () => void; onXoa?: () => void }) {
   const chiXem = p.banDau.xoa_luc !== null;
   const [b, setB] = useState(p.banDau);
   const [lich, setLich] = useState(() => p.banDau.nhac.map(dong));
@@ -52,6 +53,7 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
   const [daBam, setDaBam] = useState(false);
   const [loiLuu, setLoiLuu] = useState("");
   const [hoiKhongLich, setHoiKhongLich] = useState(false);
+  const [hoiXoa, setHoiXoa] = useState(false);
   const [dangLuu, setDangLuu] = useState(false);
   const [danhMuc, setDanhMuc] = useState<DanhMuc[]>([]);
   const [goiY, setGoiY] = useState<Record<string, string[]>>({});
@@ -128,6 +130,7 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
           <button onClick={p.onDong}>Đóng</button>
         ) : (
           <>
+            {b.id > 0 && <button className="do" disabled={dangLuu} onClick={() => setHoiXoa(true)}>Xóa</button>}
             <button onClick={p.onDong}>Hủy</button>
             <button className="chinh" disabled={dangLuu} onClick={() => luu()}>Lưu</button>
           </>
@@ -241,6 +244,15 @@ export function FormBaoLanh(p: { banDau: BaoLanh; emailMacDinh: string[]; onDong
       </Truong>
       </fieldset>
 
+      {hoiXoa && (
+        <HopXoa
+          ids={[b.id]}
+          mau={[p.banDau]}
+          bao={p.bao}
+          onDong={() => setHoiXoa(false)}
+          onXong={() => { p.onXoa?.(); p.onDong(); }}
+        />
+      )}
       {hoiKhongLich && (
         <HopThoai
           tieuDe="Chưa có lịch nhắc"

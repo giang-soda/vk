@@ -3,7 +3,8 @@ import { type DaChon, type DanhMuc, MAU_NGAY, docNgay, hienNgay, laEmail, useDin
 
 export const LOI_FORM = "Có lỗi nhập liệu, vui lòng kiểm tra lại các ô viền đỏ.";
 
-export function HopThoai(p: { tieuDe: string; rong?: number; onDong: () => void; giuKhiEsc?: boolean; loi?: string; children: ReactNode; nut: ReactNode }) {
+/** `nguy`: việc khó hoàn tác như xóa, tiêu đề có nền đỏ nhạt. */
+export function HopThoai(p: { tieuDe: string; nguy?: boolean; rong?: number; onDong: () => void; giuKhiEsc?: boolean; loi?: string; children: ReactNode; nut: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
@@ -21,7 +22,7 @@ export function HopThoai(p: { tieuDe: string; rong?: number; onDong: () => void;
       }}
       onCancel={(e) => e.preventDefault()}
     >
-      <h2>{p.tieuDe}</h2>
+      <h2 className={p.nguy ? "nguy" : ""}>{p.tieuDe}</h2>
       <div className="than">{p.children}</div>
       <div className="chan">
         <LoiForm loi={p.loi} />

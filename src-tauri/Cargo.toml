@@ -1,6 +1,6 @@
 [package]
 name = "thongbaobaolanh"
-version = "1.0.1"
+version = "1.0.2"
 description = "Sổ theo dõi và nhắc hạn thư bảo lãnh"
 edition = "2021"
 

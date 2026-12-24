@@ -5,6 +5,8 @@ import {
 } from "./api";
 import { HopThoai, Nut, ONgay } from "./chung";
 import { FormBaoLanh, banGhiMoi } from "./FormBaoLanh";
+import { HopXoa, NGAY_GIU, tenNgan } from "./HopXoa";
+import { NutIcon } from "./Icon";
 
 /** "chon": giá trị lấy từ trang Danh mục. */
 type Kieu = "chu" | "ngay" | "so" | "co" | "chon";
@@ -39,9 +41,9 @@ const NHOM: [string, Cot[]][] = [
   ["Thông tin gia hạn", COT.slice(10, 13)],
 ];
 const COT_XOA: Cot = { k: "xoa_luc", ten: "Ngày giờ xóa", kieu: "ngay", rong: 150, lay: (b) => b.xoa_luc && b.xoa_luc.slice(0, 10) };
-/** Khớp với NGAY_GIU trong db.rs. */
-const NGAY_GIU = 30;
 const SO_DONG = 20;
+/** Độ rộng cột Thao tác, vừa 3 icon. */
+const COT_NUT = 116;
 
 /** `chon`: id các giá trị danh mục, 0 là chưa chọn. */
 interface Loc { chu?: string; tu?: string; den?: string; chon?: number[] }
@@ -222,8 +224,6 @@ const DauTich = () => (
   </svg>
 );
 
-const tenNgan = (b: BaoLanh) => [b.khach_hang, b.du_an, b.so_thu || b.so_hd].filter(Boolean).join(" - ");
-
 interface KetQuaDoc { moi: BaoLanh[]; trung: string[]; loi: string[]; gia_tri_moi: string[] }
 
 /** Dùng chung cho trang Danh sách và trang Đã xóa (`daXoa`). */
@@ -243,11 +243,13 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
   const [danhDau, setDanhDau] = useState<Set<number>>(new Set());
   const [sua, setSua] = useState<BaoLanh | null>(null);
   const [xoa, setXoa] = useState<{ ids: number[]; mau: BaoLanh[] } | null>(null);
+  /** Thư đang được hỏi tạo bản sao. */
+  const [saoTu, setSaoTu] = useState<BaoLanh | null>(null);
   const [nhap, setNhap] = useState<KetQuaDoc | null>(null);
   const [macDinh, setMacDinh] = useState(true);
   const [xuat, setXuat] = useState(false);
   /** Việc đang xử lý, để khóa nút và hiện vòng xoay. */
-  const [ban, setBan] = useState<"" | "nhap" | "xuat" | "xoa" | "khoi_phuc">("");
+  const [ban, setBan] = useState<"" | "nhap" | "xuat" | "sao" | "khoi_phuc">("");
   /** Lỗi hiện trong hộp thoại đang mở. */
   const [loiHop, setLoiHop] = useState("");
 
@@ -361,15 +363,15 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
       });
   };
   const hoiXoa = (ids: number[]) => {
-    setLoiHop("");
     goi<BaoLanh[]>("theo_ids", { ids: ids.slice(0, 20), daxoa: daXoa }).then((mau) => setXoa({ ids, mau }), loi);
   };
-  const xacNhanXoa = () =>
-    lam("xoa", async () => {
-      const n = await goi<number>(daXoa ? "xoa_vinh_vien" : "xoa_bao_lanh", { ids: xoa!.ids });
-      boChon();
-      setXoa(null);
-      p.bao(daXoa ? `Đã xóa vĩnh viễn ${hienSo(n)} thư bảo lãnh` : `Đã xóa ${hienSo(n)} thư bảo lãnh`);
+  /** Lưu bản sao ngay rồi mở ra để sửa. */
+  const taoBanSao = () =>
+    lam("sao", async () => {
+      const id = await goi<number>("luu_bao_lanh", { b: { ...saoTu!, id: 0 } });
+      const [b] = await goi<BaoLanh[]>("theo_ids", { ids: [id], daxoa: false });
+      setSaoTu(null);
+      setSua(b);
     }, setLoiHop);
   const khoiPhuc = (ids: number[]) =>
     lam("khoi_phuc", async () => {
@@ -483,12 +485,12 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
       )}
 
       <div className="cuon">
-        <table style={{ width: 40 + 50 + (daXoa ? 236 : 110) + cot.reduce((s, c) => s + c.rong, 0) }}>
+        <table style={{ width: 40 + 50 + COT_NUT + cot.reduce((s, c) => s + c.rong, 0) }}>
           <colgroup>
             <col style={{ width: 40 }} />
             <col style={{ width: 50 }} />
             {cot.map((c) => <col key={c.k} style={{ width: c.rong }} />)}
-            <col style={{ width: daXoa ? 236 : 110 }} />
+            <col style={{ width: COT_NUT }} />
           </colgroup>
           <thead>
             <tr>
@@ -538,17 +540,18 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
                     </td>
                   );
                 })}
-                <td className="dinh">
+                <td className="dinh" onDoubleClick={(e) => e.stopPropagation()}>
                   {daXoa ? (
                     <>
-                      <button className="nhe" onClick={() => setSua(b)}>Xem</button>
-                      <button className="nhe" disabled={!!ban} onClick={() => khoiPhuc([b.id])}>Khôi phục</button>
-                      <button className="nhe do" disabled={!!ban} onClick={() => setXoa({ ids: [b.id], mau: [b] })}>Xóa vĩnh viễn</button>
+                      <NutIcon icon="xem" ten="Xem chi tiết" onClick={() => setSua(b)} />
+                      <NutIcon icon="khoi_phuc" ten="Khôi phục" disabled={!!ban} onClick={() => khoiPhuc([b.id])} />
+                      <NutIcon icon="xoa" ten="Xóa vĩnh viễn" className="do" disabled={!!ban} onClick={() => setXoa({ ids: [b.id], mau: [b] })} />
                     </>
                   ) : (
                     <>
-                      <button className="nhe" onClick={() => setSua(b)}>Sửa</button>
-                      <button className="nhe do" disabled={!!ban} onClick={() => { setLoiHop(""); setXoa({ ids: [b.id], mau: [b] }); }}>Xóa</button>
+                      <NutIcon icon="sua" ten="Sửa" onClick={() => setSua(b)} />
+                      <NutIcon icon="sao" ten="Tạo bản sao" disabled={!!ban} onClick={() => { setLoiHop(""); setSaoTu(b); }} />
+                      <NutIcon icon="xoa" ten="Xóa" className="do" disabled={!!ban} onClick={() => setXoa({ ids: [b.id], mau: [b] })} />
                     </>
                   )}
                 </td>
@@ -581,33 +584,35 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
         <button disabled={t >= soTrang} onClick={() => setTrang(t + 1)}>Sau</button>
       </div>
 
-      {sua && <FormBaoLanh banDau={sua} emailMacDinh={p.cauHinh?.email_nhan ?? []} onDong={() => setSua(null)} />}
+      {sua && <FormBaoLanh banDau={sua} emailMacDinh={p.cauHinh?.email_nhan ?? []} bao={p.bao} onDong={() => setSua(null)} onXoa={() => chon([sua], false)} />}
 
-      {xoa && (
+      {saoTu && (
         <HopThoai
-          tieuDe={`Xóa ${daXoa ? "vĩnh viễn " : ""}${xoa.ids.length > 1 ? `${hienSo(xoa.ids.length)} ` : ""}thư bảo lãnh?`}
+          tieuDe="Tạo bản sao thư bảo lãnh?"
           giuKhiEsc={!!ban}
-          onDong={() => setXoa(null)}
+          onDong={() => setSaoTu(null)}
           loi={loiHop}
           nut={
             <>
-              <button autoFocus disabled={!!ban} onClick={() => setXoa(null)}>Hủy</button>
-              <Nut className="nguy" dang={ban === "xoa"} onClick={xacNhanXoa}>
-                {ban === "xoa" ? "Đang xóa…" : daXoa ? "Xóa vĩnh viễn" : "Xóa"}
-              </Nut>
+              <button disabled={!!ban} onClick={() => setSaoTu(null)}>Hủy</button>
+              <Nut autoFocus className="chinh" dang={ban === "sao"} onClick={taoBanSao}>{ban === "sao" ? "Đang tạo…" : "Tạo bản sao"}</Nut>
             </>
           }
         >
-          <ul className={xoa.ids.length > 1 ? "ket-qua" : ""}>
-            {xoa.mau.map((b) => <li key={b.id}><b>{tenNgan(b)}</b></li>)}
-            {xoa.ids.length > xoa.mau.length && <li>và {hienSo(xoa.ids.length - xoa.mau.length)} thư khác</li>}
-          </ul>
-          <p>
-            {daXoa
-              ? "Không thể khôi phục sau khi xóa vĩnh viễn."
-              : `Sẽ ngừng nhắc hạn. Có thể khôi phục từ mục Đã xóa trong ${NGAY_GIU} ngày.`}
-          </p>
+          <p><b>{tenNgan(saoTu)}</b></p>
+          <p>Bản sao có đủ nội dung và lịch nhắc của thư này, được thêm ngay vào danh sách rồi mở ra để bạn sửa.</p>
         </HopThoai>
+      )}
+
+      {xoa && (
+        <HopXoa
+          ids={xoa.ids}
+          mau={xoa.mau}
+          vinhVien={daXoa}
+          bao={p.bao}
+          onDong={() => setXoa(null)}
+          onXong={() => { boChon(); setXoa(null); }}
+        />
       )}
 
       {xuat && (
