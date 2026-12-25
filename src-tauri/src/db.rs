@@ -295,6 +295,9 @@ pub struct TrangDanhSach {
     /// Trang thực tế, có thể nhỏ hơn trang yêu cầu khi dữ liệu ít đi.
     pub trang: i64,
     pub tong: i64,
+    /// Tổng của mọi thư khớp tab và bộ lọc, không chỉ trang này.
+    pub tong_gia_tri: f64,
+    pub tong_ky_quy: f64,
     pub con: i64,
     pub het: i64,
     pub xoa: i64,
@@ -407,28 +410,66 @@ fn dieu_kien(q: &TruyVan, bay_gio: &str) -> KetQua<(String, Vec<Value>)> {
     Ok((dk, ts))
 }
 
+/// Chạy `viec`, dừng giữa chừng với lỗi khi `cu` trả về true. Chỉ dùng cho việc đọc.
+pub fn dung_khi<T>(
+    c: &Connection,
+    cu: impl Fn() -> bool + Send + 'static,
+    viec: impl FnOnce() -> KetQua<T>,
+) -> KetQua<T> {
+    if cu() {
+        return Err("Đã có lần đọc mới hơn".into());
+    }
+    // Gỡ cả khi `viec` panic, nếu không các lệnh sau trên cùng kết nối cũng bị dừng.
+    struct Go<'a>(&'a Connection);
+    impl Drop for Go<'_> {
+        fn drop(&mut self) {
+            self.0.progress_handler(0, None::<fn() -> bool>);
+        }
+    }
+    let _go = Go(c);
+    c.progress_handler(10_000, Some(cu));
+    viec()
+}
+
+/// Bảng nguồn cho điều kiện từ `dieu_kien`. Khi có lọc thì quét thẳng cả bảng: đi theo chỉ mục
+/// ngày hết hạn phải nhảy tới từng thư một, chậm hơn hơn 10 lần với sổ 1 triệu thư.
+fn nguon(q: &TruyVan, dk: &str) -> String {
+    // Điều kiện riêng của tab không có AND, chỉ bộ lọc mới thêm vào.
+    format!("{} b{}", q.bang(), if dk.contains(" AND ") { " NOT INDEXED" } else { "" })
+}
+
 pub fn trang_danh_sach(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<TrangDanhSach> {
     let nay = &bay_gio[..10];
     let dem = |bang: &str, dk: &str, ts: Vec<Value>| -> KetQua<i64> {
-        c.query_row(&format!("SELECT COUNT(*) FROM {bang} b WHERE {dk}"), params_from_iter(ts), |r| r.get(0))
+        c.query_row(&format!("SELECT COUNT(*) FROM {bang} WHERE {dk}"), params_from_iter(ts), |r| r.get(0))
             .map_err(loi)
     };
-    let con = dem("bao_lanh", "b.ngay_het_han>=?", vec![nay.to_string().into()])?;
-    let het = dem("bao_lanh", "b.ngay_het_han<?", vec![nay.to_string().into()])?;
+    let con = dem("bao_lanh b", "b.ngay_het_han>=?", vec![nay.to_string().into()])?;
+    let het = dem("bao_lanh b", "b.ngay_het_han<?", vec![nay.to_string().into()])?;
     let xoa = dem("luu_tru", "1", vec![])?;
     let (dk, mut ts) = dieu_kien(q, bay_gio)?;
-    let tong = dem(q.bang(), &dk, ts.clone())?;
+    let nguon = nguon(q, &dk);
+    // Phải đọc từng thư để cộng nên luôn quét thẳng bảng. Dùng TOTAL vì SUM báo lỗi khi tràn số nguyên.
+    let (tong, tong_gia_tri, tong_ky_quy): (i64, f64, f64) = c
+        .query_row(
+            &format!("SELECT COUNT(*), TOTAL(b.gia_tri), TOTAL({KY_QUY}) FROM {} b NOT INDEXED WHERE {dk}", q.bang()),
+            params_from_iter(ts.clone()),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(loi)?;
     let so_dong = q.so_dong.clamp(1, 1000);
     let trang = q.trang.clamp(1, ((tong + so_dong - 1) / so_dong).max(1));
     ts.push(so_dong.into());
     ts.push(((trang - 1) * so_dong).into());
     let da_xoa = q.tab == "xoa";
     let them = if da_xoa { COT_DA_XOA } else { "" };
+    let thu_tu = q.thu_tu(bay_gio)?;
+    // Tìm id của trang trước rồi mới đọc đủ cột, để không phải ghép danh mục cho mọi thư khớp lọc.
     let dong = c
         .prepare(&format!(
-            "SELECT {COT}{them} FROM {} b WHERE {dk} {} LIMIT ? OFFSET ?",
-            q.bang(),
-            q.thu_tu(bay_gio)?
+            "SELECT {COT}{them} FROM {} b NOT INDEXED
+             WHERE b.id IN (SELECT b.id FROM {nguon} WHERE {dk} {thu_tu} LIMIT ? OFFSET ?) {thu_tu}",
+            q.bang()
         ))
         .map_err(loi)?
         .query_map(params_from_iter(ts), |r| if da_xoa { doc_dong_da_xoa(r, bay_gio) } else { doc_dong(r) })
@@ -436,13 +477,13 @@ pub fn trang_danh_sach(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<Tra
         .collect::<Result<Vec<_>, _>>()
         .map_err(loi)?;
     let dong = if da_xoa { dong } else { kem_nhac(c, dong)? };
-    Ok(TrangDanhSach { dong, trang, tong, con, het, xoa })
+    Ok(TrangDanhSach { dong, trang, tong, tong_gia_tri, tong_ky_quy, con, het, xoa })
 }
 
 /// Id của mọi bản ghi khớp tab và bộ lọc, cho nút "Chọn tất cả".
 pub fn loc_ids(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<Vec<i64>> {
     let (dk, ts) = dieu_kien(q, bay_gio)?;
-    c.prepare(&format!("SELECT b.id FROM {} b WHERE {dk}", q.bang()))
+    c.prepare(&format!("SELECT b.id FROM {} WHERE {dk}", nguon(q, &dk)))
         .map_err(loi)?
         .query_map(params_from_iter(ts), |r| r.get(0))
         .map_err(loi)?
@@ -1074,6 +1115,12 @@ mod tests {
         let r = xem(q("con", 99, &[]), t);
         assert_eq!((r.tong, r.trang, r.dong.len(), r.con, r.het), (25, 3, 5, 25, 0));
         assert_eq!(r.dong[0].nhac.len(), 3);
+        // Tổng tính trên cả tab chứ không chỉ 5 dòng của trang này, và theo bộ lọc.
+        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (30000.0, 3000.0));
+        let r = xem(q("con", 1, &[("gia_tri", "", "500", "700")]), t);
+        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (1800.0, 180.0));
+        let r = xem(q("het", 1, &[]), t);
+        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (0.0, 0.0));
         // Đúng ngày hết hạn vẫn còn hạn, hôm sau mới hết.
         assert_eq!(xem(q("con", 1, &[]), "2027-01-20T23:59").tong, 25);
         assert_eq!(xem(q("het", 1, &[]), "2027-01-21T00:00").tong, 25);
@@ -1101,6 +1148,32 @@ mod tests {
         assert!(trang_danh_sach(&c, &TruyVan { sap: "id; DROP".into(), ..q("con", 1, &[]) }, t).is_err());
         assert_eq!(loc_ids(&c, &q("con", 1, &[]), t).unwrap().len(), 25);
         assert_eq!(goi_y(&c).unwrap()["khach_hang"], ["Hòa Bình", "Đông Á"]);
+    }
+
+    #[test]
+    fn dung_truy_van_cu_roi_van_dung_tiep() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        let c = kho();
+        let dai = || {
+            c.query_row(
+                "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<300000) SELECT COUNT(*) FROM t",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(loi)
+        };
+        let cu = Arc::new(AtomicBool::new(false));
+        let co = cu.clone();
+        let r = dung_khi(&c, move || co.load(Ordering::Relaxed), || {
+            cu.store(true, Ordering::Relaxed);
+            dai()
+        });
+        assert!(r.is_err());
+        assert!(dung_khi(&c, || true, || -> KetQua<()> { panic!("không được chạy") }).is_err());
+        // Gỡ xong thì kết nối dùng bình thường.
+        assert_eq!(dai().unwrap(), 300000);
+        assert_eq!(dung_khi(&c, || false, dai).unwrap(), 300000);
     }
 
     #[test]
@@ -1149,6 +1222,7 @@ mod tests {
         let q = TruyVan { tab: "xoa".into(), trang: 1, so_dong: 10, ..Default::default() };
         let r = trang_danh_sach(&c, &q, "2027-01-19T09:00").unwrap();
         assert_eq!((r.tong, r.xoa, r.dong[0].nhac.len()), (1, 1, 3));
+        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (0.0, 0.0));
         assert_eq!(r.dong[0].xoa_luc.as_deref(), Some("2027-01-17T10:00"));
         assert_eq!(r.dong[0].ngay_nhac_gia_han.as_deref(), Some("2027-01-20"));
         // Xem chi tiết thư đã xóa cũng có đủ lịch nhắc.

@@ -165,6 +165,14 @@ pub fn doc(duong_dan: &str, da_co: &[BaoLanh], dinh_dang: &str, dm: &[DanhMuc]) 
                 .filter_map(|(j, o)| cot_cua(&chuoi(o)).map(|k| (k, j)))
                 .collect();
             if cot.contains_key("so_hd") && cot.contains_key("het_han") {
+                // Tiêu đề gộp hai dòng (như Ghi chú trong file xuất) có chữ nằm ở dòng trên.
+                if let Some(tren) = i.checked_sub(1).and_then(|t| vung.rows().nth(t)) {
+                    for (j, o) in tren.iter().enumerate().filter(|(j, _)| chuoi(&r[*j]).is_empty()) {
+                        if let Some(k) = cot_cua(&chuoi(o)) {
+                            cot.entry(k).or_insert(j);
+                        }
+                    }
+                }
                 bat_dau = i + 1;
                 break;
             }
@@ -262,6 +270,7 @@ fn ghi_trang(ws: &mut Worksheet, ds: &[BaoLanh], dinh_dang: &str) -> Result<(), 
     let dau = o.clone().set_bold().set_background_color(0xD8E4BC);
     let xanh = o.clone().set_bold().set_background_color(0x8DB4E2).set_font_color(0xFF0000);
     let o_so = o.clone().set_num_format("#,##0").set_align(FormatAlign::Right);
+    let o_trai = o.clone().set_align(FormatAlign::Left);
     let o_pt = o.clone().set_num_format("0.0%");
     let o_ngay = o.clone().set_num_format(match dinh_dang {
         "mdy" => "m/d/yyyy",
@@ -270,18 +279,19 @@ fn ghi_trang(ws: &mut Worksheet, ds: &[BaoLanh], dinh_dang: &str) -> Result<(), 
     });
 
     ws.set_name("Sổ theo dõi")?;
-    let rong = [5, 20, 15, 15, 15, 15, 16, 13, 17, 10, 16, 13, 14, 13];
+    let rong = [5, 20, 15, 15, 15, 15, 16, 13, 17, 10, 16, 13, 14, 13, 40];
     for (i, w) in rong.iter().enumerate() {
         ws.set_column_width(i as u16, *w as f64)?;
     }
     let tieu_de = chu.clone().set_bold().set_font_size(20).set_align(FormatAlign::Center);
-    ws.merge_range(1, 0, 1, 13, "SỔ THEO DÕI THƯ BẢO LÃNH", &tieu_de)?;
+    ws.merge_range(1, 0, 1, 14, "SỔ THEO DÕI THƯ BẢO LÃNH", &tieu_de)?;
     ws.set_row_height(1, 28)?;
 
     ws.merge_range(3, 0, 4, 0, "STT", &dau)?;
     ws.merge_range(3, 1, 3, 3, "Thông tin HĐ làm bảo lãnh", &dau)?;
     ws.merge_range(3, 4, 3, 10, "Thông tin thư bảo lãnh phát hành", &dau)?;
     ws.merge_range(3, 11, 3, 13, "Thông tin gia hạn", &dau)?;
+    ws.merge_range(3, 14, 4, 14, "Ghi chú", &dau)?;
     ws.set_row_height(3, 28)?;
     ws.set_row_height(4, 36)?;
     let cot = [
@@ -292,7 +302,7 @@ fn ghi_trang(ws: &mut Worksheet, ds: &[BaoLanh], dinh_dang: &str) -> Result<(), 
     for (i, t) in cot.iter().enumerate() {
         ws.write_with_format(4, i as u16 + 1, *t, &dau)?;
     }
-    for c in 0..14u16 {
+    for c in 0..15u16 {
         let t = match c {
             0 => "A",
             8 => "1",
@@ -330,9 +340,26 @@ fn ghi_trang(ws: &mut Worksheet, ds: &[BaoLanh], dinh_dang: &str) -> Result<(), 
         ws.write_with_format(r, 8, b.gia_tri as f64, &o_so)?;
         ws.write_with_format(r, 9, b.ty_le_ky_quy / 100.0, &o_pt)?;
         let ky_quy = (b.gia_tri as f64 * b.ty_le_ky_quy / 100.0).round();
-        let ct = Formula::new(format!("=I{0}*J{0}", r + 1)).set_result(ky_quy.to_string());
+        let ct = Formula::new(format!("=ROUND(I{0}*J{0},0)", r + 1)).set_result(ky_quy.to_string());
         ws.write_with_format(r, 10, ct, &o_so)?;
         ws.write_with_format(r, 12, if b.can_gia_han { "x" } else { "" }, &o)?;
+        ws.write_with_format(r, 14, b.ghi_chu.as_str(), &o_trai)?;
+    }
+
+    if !ds.is_empty() {
+        // Chữ "Tổng" nằm ở cột STT nên khi nhập lại, dòng này được bỏ qua như dòng trống.
+        let r = ds.len() as u32 + 6;
+        let dau_so = dau.clone().set_num_format("#,##0").set_align(FormatAlign::Right);
+        ws.merge_range(r, 0, r, 7, "Tổng", &dau)?;
+        for c in 9..15 {
+            ws.write_blank(r, c, &dau)?;
+        }
+        let gia_tri: i64 = ds.iter().map(|b| b.gia_tri).sum();
+        let ky_quy: f64 = ds.iter().map(|b| (b.gia_tri as f64 * b.ty_le_ky_quy / 100.0).round()).sum();
+        for (c, cot, tong) in [(8, 'I', gia_tri.to_string()), (10, 'K', ky_quy.to_string())] {
+            let ct = Formula::new(format!("=SUM({cot}7:{cot}{r})")).set_result(tong);
+            ws.write_with_format(r, c, ct, &dau_so)?;
+        }
     }
     Ok(())
 }
@@ -356,7 +383,7 @@ mod tests {
             ngay_het_han: "2027-01-20".into(),
             can_gia_han: true,
             ngay_nhac_gia_han: Some("2027-01-11".into()),
-            ghi_chu: "Gọi ngân hàng".into(),
+            ghi_chu: "Gọi ngân hàng\nhỏi chị Lan".into(),
             emails: vec!["a@b.vn".into(), "c@d.vn".into()],
             ..Default::default()
         };
@@ -364,9 +391,16 @@ mod tests {
         b2.so_thu = String::new();
         b2.ngay_phat_hanh = None;
         b2.can_gia_han = false;
+        b2.ghi_chu = String::new();
         let f = std::env::temp_dir().join(format!("tbl_test_{}.xlsx", std::process::id()));
         let p = f.to_str().unwrap();
         xuat(p, &[b.clone(), b2.clone()], "dmy").unwrap();
+        // Dòng tổng ngay dưới thư cuối, đúng cột Giá trị và Số tiền ký quỹ.
+        let vung = open_workbook_auto(p).unwrap().worksheet_range("Sổ theo dõi").unwrap();
+        let so = |r, c| so_tien(vung.get_value((r, c)).unwrap()).unwrap();
+        assert_eq!(chuoi(vung.get_value((8, 0)).unwrap()), "Tổng");
+        assert_eq!((so(8, 8), so(8, 10)), (so(6, 8) + so(7, 8), so(6, 10) + so(7, 10)));
+        assert_eq!((so(8, 8), so(8, 10)), (2317657018, 173824276));
         let c = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::khoi_tao(&c).unwrap();
         let dm = danh_muc::tat_ca(&c, false).unwrap();
@@ -374,8 +408,7 @@ mod tests {
         let mut muon = vec![b.clone(), b2];
         for m in &mut muon {
             m.ngay_nhac_gia_han = None;
-            // File xuất theo đúng mẫu nên không có ghi chú và email.
-            m.ghi_chu = String::new();
+            // File xuất không có email nhận thêm.
             m.emails = vec![];
             m.nhac = vec![Nhac { thoi_diem: "2027-01-11T09:00".into(), ..Default::default() }];
         }
@@ -383,6 +416,23 @@ mod tests {
         assert_eq!(format!("{:?}", k.moi), format!("{muon:?}"));
         assert_eq!(doc(p, &[b], "dmy", &[]).unwrap().trung.len(), 1);
         std::fs::remove_file(f).unwrap();
+    }
+
+    #[test]
+    fn khong_co_cot_ghi_chu_van_nhap() {
+        let mut wb = Workbook::new();
+        let w = wb.add_worksheet();
+        for (c, t) in ["Số HĐ", "Ngày hết hạn"].iter().enumerate() {
+            w.write(0, c as u16, *t).unwrap();
+        }
+        w.write(1, 0, "HD1").unwrap();
+        w.write(1, 1, "20/01/2027").unwrap();
+        let f = std::env::temp_dir().join(format!("tbl_khong_ghi_chu_{}.xlsx", std::process::id()));
+        wb.save(&f).unwrap();
+        let k = doc(f.to_str().unwrap(), &[], "dmy", &[]).unwrap();
+        std::fs::remove_file(f).unwrap();
+        assert!(k.loi.is_empty(), "{:?}", k.loi);
+        assert_eq!((k.moi.len(), k.moi[0].ghi_chu.as_str()), (1, ""));
     }
 
     #[test]

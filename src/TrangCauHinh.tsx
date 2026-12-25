@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { type CauHinh, goi, hienNgay, laEmail } from "./api";
+import { type CauHinh, goi, hienNgay, laEmail, thieuEmail } from "./api";
 import { LOI_FORM, LoiForm, OEmail, Truong, toiOSai } from "./chung";
 
 type Kieu = "luu" | "mail" | "windows";
@@ -59,6 +59,9 @@ export function TrangCauHinh(p: { cauHinh: CauHinh; onLuu: () => Promise<void>; 
 
   return (
     <main className="cau-hinh">
+      {thieuEmail(p.cauHinh) && (
+        <div className="bang-tin">Chưa cấu hình đủ email nên thông báo chỉ hiện trên máy này. Cách cài đặt với Gmail có trong trang Trợ giúp, mục Email.</div>
+      )}
       <section>
         <h2>Email gửi thông báo</h2>
         <div className="luoi hai">

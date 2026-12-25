@@ -1,7 +1,7 @@
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  type BaoLanh, type CauHinh, type DaChon, type DanhMuc, type TrangDanhSach, cachNgay, canhBaoHan, goi, hienNgay, hienSo, hienTyLe, homNay, kyQuy, tenDaChon, useDinhDang, useTuTai,
+  type BaoLanh, type CauHinh, type DaChon, type DanhMuc, type TrangDanhSach, cachNgay, canhBaoHan, goi, hienNgay, hienSo, hienTyLe, homNay, kyQuy, tenDaChon, thieuEmail, useDinhDang, useTuTai,
 } from "./api";
 import { HopThoai, Nut, ONgay } from "./chung";
 import { FormBaoLanh, banGhiMoi } from "./FormBaoLanh";
@@ -25,9 +25,9 @@ const COT: Cot[] = [
   { k: "ngan_hang", ten: "Ngân hàng phát hành", kieu: "chu", rong: 130, lay: (b) => b.ngan_hang },
   { k: "so_thu", ten: "Số thư bảo lãnh", kieu: "chu", rong: 140, lay: (b) => b.so_thu },
   { k: "phat_hanh", ten: "Ngày phát hành", kieu: "ngay", rong: 110, lay: (b) => b.ngay_phat_hanh },
-  { k: "gia_tri", ten: "Giá trị", kieu: "so", rong: 165, lay: (b) => b.gia_tri },
+  { k: "gia_tri", ten: "Giá trị", kieu: "so", rong: 180, lay: (b) => b.gia_tri },
   { k: "ty_le", ten: "Tỷ lệ ký quỹ", kieu: "so", rong: 90, lay: (b) => b.ty_le_ky_quy },
-  { k: "ky_quy", ten: "Số tiền ký quỹ", kieu: "so", rong: 165, lay: kyQuy },
+  { k: "ky_quy", ten: "Số tiền ký quỹ", kieu: "so", rong: 180, lay: kyQuy },
   { k: "het_han", ten: "Ngày hết hạn", kieu: "ngay", rong: 110, lay: (b) => b.ngay_het_han },
   { k: "gia_han", ten: "Có phải gia hạn không", kieu: "co", rong: 100, lay: (b) => b.can_gia_han },
   { k: "nhac", ten: "Ngày nhắc gia hạn", kieu: "ngay", rong: 110, lay: (b) => b.ngay_nhac_gia_han },
@@ -42,6 +42,10 @@ const NHOM: [string, Cot[]][] = [
 ];
 const COT_XOA: Cot = { k: "xoa_luc", ten: "Ngày giờ xóa", kieu: "ngay", rong: 150, lay: (b) => b.xoa_luc && b.xoa_luc.slice(0, 10) };
 const SO_DONG = 20;
+/** Ngừng gõ chừng này mili giây rồi mới lọc. */
+const CHO_GO = 500;
+/** Số thứ tự lần đọc danh sách, luôn tăng kể cả khi giao diện tải lại; backend bỏ các lần cũ hơn. */
+let lanDoc = Date.now();
 /** Độ rộng cột Thao tác, vừa 3 icon. */
 const COT_NUT = 116;
 
@@ -109,12 +113,17 @@ function OLoc({ c, l, chon, onDoi }: { c: Cot; l: Loc; chon: DaChon[]; onDoi: (l
   );
 }
 
+/** Hai hàng của bảng cũng ẩn được như cột, đứng đầu danh sách và có nền riêng. */
+const HANG_TONG = "hang_tong";
+const HANG_LOC = "hang_loc";
+const MUC_HIEN: [string, string][] = [[HANG_TONG, "Tổng giá trị"], [HANG_LOC, "Bộ lọc"], ...COT.map((c): [string, string] => [c.k, c.ten])];
+
 /** Lưu các cột bị ẩn chứ không lưu cột hiện, để cột thêm sau này tự hiện. */
 const KHOA_COT_AN = "cot-an";
 function docCotAn(): Set<string> {
   try {
     const ds: unknown = JSON.parse(localStorage.getItem(KHOA_COT_AN) ?? "[]");
-    return new Set(COT.map((c) => c.k).filter((k) => Array.isArray(ds) && ds.includes(k)));
+    return new Set(MUC_HIEN.map(([k]) => k).filter((k) => Array.isArray(ds) && ds.includes(k)));
   } catch {
     return new Set();
   }
@@ -127,6 +136,8 @@ function BangTick(p: {
   className?: string;
   tatCa: string;
   muc: [string, string][];
+  /** Các mục có nền riêng. */
+  noiBat?: string[];
   chon: Set<string>;
   onDoi: (chon: Set<string>) => void;
 }) {
@@ -175,7 +186,7 @@ function BangTick(p: {
               {p.tatCa}
             </label>
             {p.muc.map(([k, ten]) => (
-              <label key={k}>
+              <label key={k} className={p.noiBat?.includes(k) ? "noi-bat" : undefined}>
                 <input type="checkbox" checked={p.chon.has(k)} onChange={(e) => doi(k, e.target.checked)} />
                 {ten}
               </label>
@@ -191,11 +202,12 @@ function ChonCot({ an, onDoi }: { an: Set<string>; onDoi: (an: Set<string>) => v
   return (
     <BangTick
       nhan="Cột hiển thị"
-      chu={`Cột hiển thị${an.size ? ` (${COT.length - an.size}/${COT.length})` : ""}`}
-      tatCa="Tất cả các cột"
-      muc={COT.map((c) => [c.k, c.ten])}
-      chon={new Set(COT.map((c) => c.k).filter((k) => !an.has(k)))}
-      onDoi={(hien) => onDoi(new Set(COT.map((c) => c.k).filter((k) => !hien.has(k))))}
+      chu={`Cột hiển thị${an.size ? ` (${MUC_HIEN.length - an.size}/${MUC_HIEN.length})` : ""}`}
+      tatCa="Tất cả"
+      muc={MUC_HIEN}
+      noiBat={[HANG_TONG, HANG_LOC]}
+      chon={new Set(MUC_HIEN.map(([k]) => k).filter((k) => !an.has(k)))}
+      onDoi={(hien) => onDoi(new Set(MUC_HIEN.map(([k]) => k).filter((k) => !hien.has(k))))}
     />
   );
 }
@@ -227,7 +239,7 @@ const DauTich = () => (
 interface KetQuaDoc { moi: BaoLanh[]; trung: string[]; loi: string[]; gia_tri_moi: string[] }
 
 /** Dùng chung cho trang Danh sách và trang Đã xóa (`daXoa`). */
-export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHinh: () => void; bao: (s: string, loi?: boolean) => void }) {
+export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; bao: (s: string, loi?: boolean, file?: string) => void }) {
   const k = useDinhDang();
   const [kq, setKq] = useState<TrangDanhSach | null>(null);
   const [mailLoi, setMailLoi] = useState({ so_luong: 0, ly_do: null as string | null });
@@ -266,12 +278,27 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
   };
 
   const q = { tab, loc, sap: sap?.k ?? "", giam: sap?.giam ?? false, trang, so_dong: soDong };
-  const khoa = JSON.stringify(q);
-  const lan = useRef(0);
+  const khoaMoi = JSON.stringify(q);
+  /** Truy vấn đang dùng: theo sau `khoaMoi` khi người dùng ngừng gõ lọc. */
+  const [khoa, setKhoa] = useState(khoaMoi);
+  /** Truy vấn của kết quả đang hiện. */
+  const [khoaXong, setKhoaXong] = useState("");
+  const coLoc = Object.values(loc).some(dangLoc);
+  /** Danh sách đang hiện chưa theo kịp lọc, sắp xếp, trang hoặc tab vừa chọn. */
+  const dangTai = khoaXong !== khoaMoi;
+  useEffect(() => {
+    if (khoa === khoaMoi) return;
+    // Chỉ đợi khi đổi bộ lọc; đổi trang, sắp xếp hay bỏ hết lọc thì tải ngay.
+    const doiLoc = JSON.stringify(JSON.parse(khoa).loc) !== JSON.stringify(JSON.parse(khoaMoi).loc);
+    const h = setTimeout(() => setKhoa(khoaMoi), doiLoc && coLoc ? CHO_GO : 0);
+    return () => clearTimeout(h);
+  }, [khoa, khoaMoi, coLoc]);
   const tai = useCallback(() => {
-    // Gõ lọc nhanh thì kết quả cũ có thể về sau, chỉ nhận kết quả của lần gọi cuối.
-    const n = ++lan.current;
-    goi<TrangDanhSach>("danh_sach", { q: JSON.parse(khoa) }).then((r) => n === lan.current && setKq(r), loi);
+    // Chỉ nhận kết quả của lần gọi cuối; lần cũ bị backend dừng giữa chừng nên bỏ qua cả lỗi.
+    const n = ++lanDoc;
+    goi<TrangDanhSach>("danh_sach", { q: JSON.parse(khoa), lan: n })
+      .then((r) => n === lanDoc && setKq(r), (e) => n === lanDoc && loi(e))
+      .then(() => n === lanDoc && setKhoaXong(khoa));
     goi<typeof mailLoi>("mail_loi").then(setMailLoi, loi);
     goi<DanhMuc[]>("ds_danh_muc", { dem: false }).then(
       (ds) => setLoai(ds.find((d) => d.khoa === "loai_bao_lanh")?.gia_tri ?? []),
@@ -283,12 +310,12 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
   const nay = homNay();
   const daXoa = tab === "xoa";
   const hienCot = (c: Cot) => daXoa || !cotAn.has(c.k);
+  const hienHang = (k: string) => daXoa || !cotAn.has(k);
   const cot = daXoa ? [COT_XOA, ...COT] : COT.filter(hienCot);
   const dong = kq?.dong ?? [];
   const tong = kq?.tong ?? 0;
   const soTab = { con: kq?.con ?? 0, het: kq?.het ?? 0, xoa: kq?.xoa ?? 0 };
   const tatCa = soTab.con + soTab.het;
-  const coLoc = Object.values(loc).some(dangLoc);
   const boChon = () => setDanhDau(new Set());
   const datLai = () => {
     if (coLoc) boChon();
@@ -300,10 +327,11 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
   const doiCotAn = (an: Set<string>) => {
     setCotAn(an);
     localStorage.setItem(KHOA_COT_AN, JSON.stringify([...an]));
-    // Ẩn cột thì bỏ luôn lọc và sắp xếp của nó, để danh sách không bị lọc bởi ô không nhìn thấy.
-    const coLocAn = Object.entries(loc).some(([k, l]) => an.has(k) && dangLoc(l));
+    // Ẩn cột thì bỏ luôn lọc và sắp xếp của nó, ẩn hàng Bộ lọc thì bỏ mọi lọc, để danh sách không bị lọc bởi ô không nhìn thấy.
+    const boLoc = (k: string) => an.has(HANG_LOC) || an.has(k);
+    const coLocAn = Object.entries(loc).some(([k, l]) => boLoc(k) && dangLoc(l));
     if (coLocAn) {
-      setLoc(Object.fromEntries(Object.entries(loc).filter(([k]) => !an.has(k))));
+      setLoc(Object.fromEntries(Object.entries(loc).filter(([k]) => !boLoc(k))));
       boChon();
     }
     const boSap = sap && an.has(sap.k);
@@ -315,7 +343,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
     setTab(x);
     setTrang(1);
     boChon();
-    setKq((c) => c && { ...c, dong: [], tong: 0, trang: 1 });
+    setKq((c) => c && { ...c, dong: [], tong: 0, tong_gia_tri: 0, tong_ky_quy: 0, trang: 1 });
   };
   const sapMacDinh: Sap = { k: daXoa ? "xoa_luc" : "het_han", giam: tab !== "con" };
   const sapNay = sap ?? sapMacDinh;
@@ -337,7 +365,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
       for (const b of ds) co ? s.add(b.id) : s.delete(b.id);
       return s;
     });
-  const chuaCauHinh = p.cauHinh && (!p.cauHinh.email_gui || !p.cauHinh.co_mat_khau || !p.cauHinh.email_nhan.length);
+  const tongCot: Record<string, number | undefined> = { gia_tri: kq?.tong_gia_tri, ky_quy: kq?.tong_ky_quy };
 
   const chonFile = async () => {
     const path = await open({ title: "Chọn file Excel", filters: [{ name: "Excel", extensions: ["xlsx", "xls", "xlsm"] }] }).catch(loi);
@@ -359,7 +387,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
     if (path)
       lam("xuat", async () => {
         const n = await goi<number>("xuat_excel", { path, phamvi, ids: phamvi === "chon" ? [...danhDau] : [] });
-        p.bao(`Đã xuất ${hienSo(n)} dòng ra ${path}`);
+        p.bao(`Đã xuất ${hienSo(n)} dòng ra ${path}`, false, path);
       });
   };
   const hoiXoa = (ids: number[]) => {
@@ -415,15 +443,9 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
 
   return (
     <main className={daXoa ? "ds da-xoa" : "ds"}>
-      {chuaCauHinh && !daXoa && (
-        <div className="bang-tin">
-          Chưa cấu hình đủ email nên thông báo chỉ hiện trên máy này.
-          <button onClick={p.moCauHinh}>Mở Cấu hình</button>
-        </div>
-      )}
-      {!chuaCauHinh && !daXoa && mailLoi.so_luong > 0 && (
+      {!thieuEmail(p.cauHinh) && !daXoa && mailLoi.so_luong > 0 && (
         <div className="bang-tin do" role="alert">
-          <span>{mailLoi.so_luong} email nhắc chưa gửi được, ứng dụng sẽ tự gửi lại. {mailLoi.ly_do}</span>
+          <span>Chưa gửi được email nhắc cho {hienSo(mailLoi.so_luong)} thư bảo lãnh, ứng dụng sẽ tự gửi lại. {mailLoi.ly_do}</span>
           <button onClick={() => goi("gui_lai_mail").catch(loi)}>Gửi lại ngay</button>
         </div>
       )}
@@ -444,6 +466,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
         {(coLoc || sap || soDong !== SO_DONG || t > 1) && (
           <button title={`Bỏ mọi bộ lọc và sắp xếp, về trang 1 và ${SO_DONG} dòng mỗi trang`} onClick={datLai}>Đặt lại bộ lọc</button>
         )}
+        {kq && dangTai && <span className="dang-tai" role="status"><span className="xoay" aria-hidden />Đang tải danh sách…</span>}
         <span className="gian" />
         {daXoa ? (
           <>
@@ -475,7 +498,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
       {danhDau.size > 0 && (
         <div className="hang">
           <span>Đang chọn {hienSo(danhDau.size)} hàng.</span>
-          {caTrang && danhDau.size < tong && (
+          {caTrang && !dangTai && danhDau.size < tong && (
             <button className="nhe" onClick={() => goi<number[]>("loc_ids", { q }).then((ids) => setDanhDau(new Set(ids)), loi)}>
               Chọn tất cả {hienSo(tong)} hàng{coLoc ? " khớp bộ lọc" : daXoa ? "" : " trong tab"}
             </button>
@@ -513,7 +536,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
               <th rowSpan={2} className="dinh">Thao tác</th>
             </tr>
             <tr>{NHOM.flatMap(([, ds]) => ds).filter(hienCot).map((c) => tieuDe(c))}</tr>
-            <tr className="loc">
+            {hienHang(HANG_LOC) && <tr className="loc">
               <th />
               <th />
               {cot.map((c) => (
@@ -522,7 +545,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
                 </th>
               ))}
               <th className="dinh" />
-            </tr>
+            </tr>}
           </thead>
           <tbody>
             {dong.map((b, i) => (
@@ -558,9 +581,18 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
               </tr>
             ))}
           </tbody>
+          {hienHang(HANG_TONG) && tong > 0 && cot.some((c) => c.k in tongCot) && (
+            <tfoot title={coLoc ? "Tính trên mọi thư khớp bộ lọc, gồm cả các trang khác" : "Tính trên mọi thư của danh sách này, gồm cả các trang khác"}>
+              <tr>
+                <td colSpan={2}>Tổng</td>
+                {cot.map((c) => <td key={c.k} className="phai">{c.k in tongCot && hienSo(tongCot[c.k] ?? 0)}</td>)}
+                <td className="dinh" />
+              </tr>
+            </tfoot>
+          )}
         </table>
         {!kq && <p className="trong">Đang tải…</p>}
-        {kq && !tong && (coLoc || !soTab[tab]) && (
+        {kq && !tong && !dangTai && (coLoc || !soTab[tab]) && (
           <p className="trong">
             {coLoc ? "Không có thư bảo lãnh nào khớp bộ lọc."
               : daXoa ? "Chưa có thư bảo lãnh nào bị xóa."
@@ -624,7 +656,7 @@ export function DanhSach(p: { daXoa?: boolean; cauHinh: CauHinh | null; moCauHin
             </button>
             <button disabled={!danhDau.size} onClick={() => luuFile("chon")}>Các hàng đang chọn<span>{hienSo(danhDau.size)} dòng</span></button>
           </div>
-          <small>File không gồm ghi chú và email nhận thêm.</small>
+          <small>File không gồm email nhận thêm.</small>
         </HopThoai>
       )}
 

@@ -14,8 +14,9 @@ import "./styles.css";
 function App() {
   const [trang, setTrang] = useState<"ds" | "xoa" | "dm" | "ch" | "tg">("ds");
   const [cauHinh, setCauHinh] = useState<CauHinh | null>(null);
-  const [tin, setTin] = useState<{ s: string; loi: boolean } | null>(null);
-  const bao = useCallback((s: string, loi = false) => setTin({ s, loi }), []);
+  const [tin, setTin] = useState<{ s: string; loi: boolean; file?: string } | null>(null);
+  /** Có `file` thì thông báo kèm nút mở thư mục chứa file đó. */
+  const bao = useCallback((s: string, loi = false, file?: string) => setTin({ s, loi, file }), []);
   const tai = useCallback(() => goi<CauHinh>("doc_cau_hinh").then(setCauHinh, (e) => bao(String(e), true)), [bao]);
 
   useEffect(() => {
@@ -23,7 +24,7 @@ function App() {
   }, [tai]);
   useEffect(() => {
     if (!tin) return;
-    const h = setTimeout(() => setTin(null), tin.loi ? 10000 : 5000);
+    const h = setTimeout(() => setTin(null), tin.loi || tin.file ? 10000 : 5000);
     return () => clearTimeout(h);
   }, [tin]);
 
@@ -73,8 +74,8 @@ function App() {
           <button aria-current={trang === "tg" ? "page" : undefined} onClick={() => moTrang("tg")}>Trợ giúp</button>
         </nav>
       </header>
-      {trang === "xoa" && <DanhSach key="xoa" daXoa cauHinh={cauHinh} moCauHinh={() => moTrang("ch")} bao={bao} />}
-      {trang === "ds" && <DanhSach key="ds" cauHinh={cauHinh} moCauHinh={() => moTrang("ch")} bao={bao} />}
+      {trang === "xoa" && <DanhSach key="xoa" daXoa cauHinh={cauHinh} bao={bao} />}
+      {trang === "ds" && <DanhSach key="ds" cauHinh={cauHinh} bao={bao} />}
       {trang === "dm" && <TrangDanhMuc bao={bao} />}
       {trang === "tg" && <TrangTroGiup />}
       {trang === "ch" && cauHinh && <TrangCauHinh cauHinh={cauHinh} onLuu={tai} bao={bao} />}
@@ -83,7 +84,12 @@ function App() {
       )}
       {tin && (
         <div className={tin.loi ? "tin do" : "tin"} role={tin.loi ? "alert" : "status"}>
-          {tin.s}
+          <span>{tin.s}</span>
+          {tin.file && (
+            <button className="mo" onClick={() => goi("mo_thu_muc", { path: tin.file }).then(() => setTin(null), (e) => bao(String(e), true))}>
+              Mở thư mục
+            </button>
+          )}
           <button aria-label="Đóng thông báo" onClick={() => setTin(null)}>×</button>
         </div>
       )}

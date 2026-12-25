@@ -152,15 +152,23 @@ fn quet_mail(app: &AppHandle) -> KetQua<()> {
         let c = kho.khoa();
         (db::doc_cau_hinh(&c)?, db::mail_den_han(&c, &bay_gio())?)
     };
-    for n in &ds {
+    for (toi, nhom) in mail::chia_email(&h, &ds) {
         // Không giữ khóa CSDL trong lúc gửi.
-        let (tieu_de, chu, html) = mail::soan(n);
-        let kq = mail::gui(&h, &mail::nguoi_nhan(&h, &n.bao_lanh), &tieu_de, chu, html);
+        let (tieu_de, chu, html) = match nhom[..] {
+            [n] => mail::soan(n),
+            _ => mail::soan_tong_hop(&nhom),
+        };
+        let kq = mail::gui(&h, &toi, &tieu_de, chu, html);
         let c = kho.khoa();
-        match kq {
-            Ok(()) => db::mail_xong(&c, n.id)?,
-            Err(e) => db::mail_hong(&c, n, &e, &bay_gio())?,
+        // Cả nhóm nằm chung một email nên ghi kết quả cùng lúc.
+        let t = c.unchecked_transaction().map_err(db::loi)?;
+        for n in nhom {
+            match &kq {
+                Ok(()) => db::mail_xong(&t, n.id)?,
+                Err(e) => db::mail_hong(&t, n, e, &bay_gio())?,
+            }
         }
+        t.commit().map_err(db::loi)?;
     }
     if !ds.is_empty() {
         let _ = app.emit("du-lieu-doi", ());

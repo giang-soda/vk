@@ -54,6 +54,8 @@ export interface TrangDanhSach {
   dong: BaoLanh[];
   trang: number;
   tong: number;
+  tong_gia_tri: number;
+  tong_ky_quy: number;
   con: number;
   het: number;
   xoa: number;
@@ -158,6 +160,9 @@ export const conBaoNhieu = (n: number) =>
   n === 0 ? "Hết hạn hôm nay" : n > 0 ? `Còn ${n} ngày là hết hạn` : `Đã quá hạn ${-n} ngày`;
 
 // ---------- Số ----------
+
+/** Thiếu thông tin nào trong số này thì chưa gửi được email nhắc. */
+export const thieuEmail = (h: CauHinh | null) => !!h && (!h.email_gui || !h.co_mat_khau || !h.email_nhan.length);
 
 export const hienSo = (n: number) => n.toLocaleString("en-US");
 export const hienTyLe = (n: number) =>

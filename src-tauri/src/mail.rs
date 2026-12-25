@@ -5,6 +5,7 @@ use chrono::Datelike;
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Address, Message, SmtpTransport, Transport};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 fn khoa_mat_khau() -> KetQua<keyring::Entry> {
@@ -189,9 +190,154 @@ pub fn soan(n: &NhacDenHan) -> (String, String, String) {
     (tieu_de, chu, html)
 }
 
+/// Chia các lần nhắc thành từng email: những thư có cùng người nhận thì chung một email,
+/// để không gửi dồn hàng trăm email sau thời gian dài chưa gửi được.
+pub fn chia_email<'a>(h: &CauHinh, ds: &'a [NhacDenHan]) -> Vec<(Vec<String>, Vec<&'a NhacDenHan>)> {
+    let mut nhom: BTreeMap<Vec<String>, (Vec<String>, Vec<&NhacDenHan>)> = BTreeMap::new();
+    for n in ds {
+        let toi = nguoi_nhan(h, &n.bao_lanh);
+        let mut khoa: Vec<String> = toi.iter().map(|e| e.to_lowercase()).collect();
+        khoa.sort();
+        nhom.entry(khoa).or_insert_with(|| (toi, vec![])).1.push(n);
+    }
+    nhom.into_values().collect()
+}
+
+/// Số dòng tối đa trong email tổng hợp.
+const DONG_TOI_DA: usize = 100;
+
+/// Email tổng hợp nhiều thư bảo lãnh. Trả về giống `soan`.
+pub fn soan_tong_hop(ds: &[&NhacDenHan]) -> (String, String, String) {
+    let (mut con, mut qua): (Vec<&NhacDenHan>, Vec<&NhacDenHan>) = ds.iter().partition(|n| n.con_ngay >= 0);
+    con.sort_by_key(|n| n.con_ngay);
+    qua.sort_by_key(|n| -n.con_ngay);
+
+    let mo_dau = format!("Có {} thư bảo lãnh cần chú ý.", ds.len());
+    let tieu_de = match con.first() {
+        Some(n) => format!("[Nhắc bảo lãnh] {} thư cần chú ý, gần nhất {}", ds.len(), con_bao_nhieu(n.con_ngay)),
+        None => format!("[Nhắc bảo lãnh] {} thư đã quá hạn", ds.len()),
+    };
+    let mut chu = format!("{mo_dau}\n");
+    let mut html = format!(
+        "<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222\">\
+         <p style=\"font-size:16px\"><b>{mo_dau}</b></p>"
+    );
+    const O: &str = "border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top";
+    const COT: [&str; 9] = [
+        "Thời hạn", "Ngày hết hạn", "Khách hàng", "Dự án", "Số HĐ", "Số thư bảo lãnh", "Ngân hàng", "Giá trị", "Gia hạn",
+    ];
+    let mut cho = DONG_TOI_DA;
+    for (ten, nhom) in [("Chưa hết hạn", con), ("Đã quá hạn", qua)] {
+        let hien = &nhom[..nhom.len().min(cho)];
+        cho -= hien.len();
+        if hien.is_empty() {
+            continue;
+        }
+        chu += &format!("\n{ten} ({} thư)\n", nhom.len());
+        html += &format!(
+            "<p><b>{ten} ({} thư)</b></p><table style=\"border-collapse:collapse;font-size:13px\"><tr>",
+            nhom.len()
+        );
+        for t in COT {
+            html += &format!("<th style=\"{O};background:#eef3e2\">{t}</th>");
+        }
+        html += "</tr>";
+        for n in hien {
+            let b = &n.bao_lanh;
+            let o = [
+                con_bao_nhieu(n.con_ngay),
+                ngay_chu(&b.ngay_het_han),
+                b.khach_hang.clone(),
+                b.du_an.clone(),
+                b.so_hd.clone(),
+                b.so_thu.clone(),
+                b.ngan_hang.clone(),
+                tien(b.gia_tri),
+                if b.can_gia_han { "Có" } else { "Không" }.into(),
+            ];
+            chu += &format!("- {}: {} ({})\n", ten_ngan(b), o[0], o[1]);
+            html += "<tr>";
+            for v in &o {
+                html += &format!("<td style=\"{O}\">{}</td>", thoat(v));
+            }
+            html += "</tr>";
+        }
+        html += "</table>";
+    }
+    if ds.len() > DONG_TOI_DA {
+        let them = format!("Và {} thư khác, xem trong ứng dụng.", ds.len() - DONG_TOI_DA);
+        chu += &format!("\n{them}\n");
+        html += &format!("<p>{them}</p>");
+    }
+    html += "</div>";
+    (tieu_de, chu, html)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nhac(id: i64, con_ngay: i64, emails: &[&str]) -> NhacDenHan {
+        NhacDenHan {
+            id,
+            so_lan_thu: 0,
+            con_ngay,
+            bao_lanh: BaoLanh {
+                khach_hang: format!("KH<{id}>"),
+                ngay_het_han: "2027-01-20".into(),
+                emails: emails.iter().map(|e| e.to_string()).collect(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn nhieu_thu_cung_nguoi_nhan_gop_mot_email() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::khoi_tao(&c).unwrap();
+        let mut h = crate::db::doc_cau_hinh(&c).unwrap();
+        h.email_nhan = vec!["a@b.vn".into()];
+
+        // Từ 2 thư đã gộp.
+        let ds = [nhac(1, 5, &[]), nhac(2, 5, &[])];
+        assert_eq!(chia_email(&h, &ds[..1]).len(), 1);
+        assert_eq!(chia_email(&h, &ds).len(), 1);
+
+        // Khác người nhận thì không chung email; khác thứ tự hay chữ hoa vẫn là cùng người nhận.
+        let mut ds: Vec<_> = (1..=300).map(|i| nhac(i, 5, &[])).collect();
+        ds.extend((301..=302).map(|i| nhac(i, 5, &["x@b.vn", "y@b.vn"])));
+        ds.extend((303..=304).map(|i| nhac(i, 5, &["Y@b.vn", "x@b.vn"])));
+        ds.push(nhac(305, 5, &["rieng@b.vn"]));
+        let kq = chia_email(&h, &ds);
+        let mut co: Vec<_> = kq.iter().map(|(t, n)| (n.len(), t.len())).collect();
+        co.sort();
+        assert_eq!(co, [(1, 2), (4, 3), (300, 1)]);
+    }
+
+    #[test]
+    fn email_tong_hop_xep_gan_het_han_truoc() {
+        let ds = [nhac(1, -9, &[]), nhac(2, 8, &[]), nhac(3, 0, &[]), nhac(4, -1, &[])];
+        let (t, c, h) = soan_tong_hop(&ds.iter().collect::<Vec<_>>());
+        assert_eq!(t, "[Nhắc bảo lãnh] 4 thư cần chú ý, gần nhất hết hạn hôm nay");
+        let vi_tri: Vec<_> = [3, 2, 4, 1].iter().map(|i| c.find(&format!("KH<{i}>")).unwrap()).collect();
+        assert!(vi_tri.is_sorted());
+        assert!(h.contains("KH&lt;1&gt;") && !h.contains("KH<") && !c.contains("thư khác"));
+
+        // Quá 100 dòng thì cắt phần quá hạn trước.
+        let ds: Vec<_> = (1..=130).map(|i| nhac(i, if i <= 90 { 5 } else { -5 }, &[])).collect();
+        let (_, c, h) = soan_tong_hop(&ds.iter().collect::<Vec<_>>());
+        assert_eq!((c.matches("KH<").count(), h.matches("KH&lt;").count()), (100, 100));
+        assert!(c.contains("Chưa hết hạn (90 thư)") && c.contains("Đã quá hạn (40 thư)"));
+        assert!(c.contains("Và 30 thư khác"));
+
+        let ds: Vec<_> = (1..=4).map(|i| nhac(i, -i, &[])).collect();
+        let (t, c, _) = soan_tong_hop(&ds.iter().collect::<Vec<_>>());
+        assert!(t.ends_with("4 thư đã quá hạn") && !c.contains("Chưa hết hạn"));
+        if let Ok(f) = std::env::var("XEM_EMAIL") {
+            let ds: Vec<_> = (1..=9).map(|i| nhac(i, i - 4, &[])).collect();
+            std::fs::write(f, soan_tong_hop(&ds.iter().collect::<Vec<_>>()).2).unwrap();
+        }
+    }
 
     #[test]
     fn noi_dung_theo_so_ngay() {

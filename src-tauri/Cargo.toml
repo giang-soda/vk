@@ -1,6 +1,6 @@
 [package]
 name = "thongbaobaolanh"
-version = "1.0.2"
+version = "1.0.3"
 description = "Sổ theo dõi và nhắc hạn thư bảo lãnh"
 edition = "2021"
 
@@ -13,7 +13,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.37", features = ["bundled", "functions"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions", "hooks"] }
 chrono = "0.4"
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "smtp-transport", "native-tls"] }
 keyring = { version = "3", features = ["windows-native"] }

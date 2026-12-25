@@ -4,6 +4,7 @@ use crate::db::{self, bay_gio, BaoLanh, CauHinh, KetQua, MailLoi, NhacDenHan, Tr
 use crate::danh_muc::{self, DanhMuc};
 use crate::{excel, khoi_dong, lich, mail, Kho};
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Báo giao diện tải lại và cho lịch quét ngay.
@@ -13,9 +14,14 @@ fn da_doi(app: &AppHandle) {
     lich::hien_cua_so_nhac(app);
 }
 
+/// `lan` tăng dần theo từng lần gọi. Có lần mới hơn thì lần cũ dừng ngay, kể cả đang chạy dở,
+/// để gõ lọc liên tục trên sổ lớn không phải đợi lần lượt từng truy vấn.
 #[tauri::command(async)]
-pub fn danh_sach(kho: State<Kho>, q: TruyVan) -> KetQua<TrangDanhSach> {
-    db::trang_danh_sach(&kho.khoa(), &q, &bay_gio())
+pub fn danh_sach(kho: State<Kho>, q: TruyVan, lan: i64) -> KetQua<TrangDanhSach> {
+    static MOI_NHAT: AtomicI64 = AtomicI64::new(0);
+    MOI_NHAT.fetch_max(lan, Ordering::Relaxed);
+    let c = kho.khoa();
+    db::dung_khi(&c, move || lan < MOI_NHAT.load(Ordering::Relaxed), || db::trang_danh_sach(&c, &q, &bay_gio()))
 }
 
 #[tauri::command(async)]
@@ -236,4 +242,20 @@ pub fn xuat_excel(kho: State<Kho>, path: String, phamvi: String, ids: Vec<i64>) 
     ds.extend(het);
     excel::xuat(&path, &ds, &dd)?;
     Ok(ds.len())
+}
+
+/// Mở thư mục chứa file vừa xuất và chọn sẵn file đó.
+#[tauri::command(async)]
+pub fn mo_thu_muc(path: String) -> KetQua<()> {
+    use std::os::windows::process::CommandExt;
+    // Explorer không báo lỗi khi file không còn, chỉ mở một thư mục khác.
+    if !std::path::Path::new(&path).is_file() {
+        return Err("Không tìm thấy file. Có thể file đã bị xóa, đổi tên hoặc chuyển đi nơi khác.".into());
+    }
+    // Explorer chỉ hiểu dấu nháy bao riêng đường dẫn nên phải dùng raw_arg.
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("/select,\"{path}\""))
+        .spawn()
+        .map_err(|e| format!("Không mở được thư mục: {e}"))?;
+    Ok(())
 }

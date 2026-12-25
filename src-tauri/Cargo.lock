@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "thongbaobaolanh"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "calamine",
  "chrono",

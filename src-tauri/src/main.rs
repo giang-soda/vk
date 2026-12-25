@@ -225,6 +225,7 @@ fn main() {
             lenh::doc_excel,
             lenh::nhap_excel,
             lenh::xuat_excel,
+            lenh::mo_thu_muc,
         ])
         .run(tauri::generate_context!())
         .expect("không khởi động được ứng dụng");
