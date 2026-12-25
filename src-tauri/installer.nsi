@@ -242,8 +242,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 !include "pages\reinstall.nsh"
-; Soda: bỏ trang này để cài bản mới luôn ghi đè, không hỏi gỡ bản cũ.
-; Đây là thay đổi duy nhất so với mẫu gốc của tauri-cli 2.13.1; khi nâng tauri-cli cần lấy lại mẫu mới.
+; Soda: this page is removed so that a new version always overwrites the old one without asking to uninstall.
+; This is the only change from the tauri-cli 2.13.1 template; take the new template when upgrading tauri-cli.
 ; Page custom PageReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page

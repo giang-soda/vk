@@ -1,6 +1,6 @@
-//! Gửi email qua SMTP; mật khẩu nằm trong Windows Credential Manager.
+//! Sends email over SMTP; the password is kept in Windows Credential Manager.
 
-use crate::db::{doc_ngay, loi, BaoLanh, CauHinh, KetQua, NhacDenHan};
+use crate::db::{parse_date, err_str, Guarantee, Settings, AppResult, DueReminder};
 use chrono::Datelike;
 use lettre::message::{Mailbox, MultiPart};
 use lettre::transport::smtp::authentication::Credentials;
@@ -8,65 +8,65 @@ use lettre::{Address, Message, SmtpTransport, Transport};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-fn khoa_mat_khau() -> KetQua<keyring::Entry> {
-    keyring::Entry::new("SoTheoDoiThuBaoLanh", "smtp").map_err(loi)
+fn password_entry() -> AppResult<keyring::Entry> {
+    keyring::Entry::new("SoTheoDoiThuBaoLanh", "smtp").map_err(err_str)
 }
 
-pub fn luu_mat_khau(mk: &str) -> KetQua<()> {
-    // Google hiển thị mật khẩu ứng dụng thành 4 nhóm cách nhau bằng dấu cách.
-    let mk: String = mk.split_whitespace().collect();
-    khoa_mat_khau()?
-        .set_password(&mk)
+pub fn save_password(password: &str) -> AppResult<()> {
+    // Google shows app passwords as 4 groups separated by spaces.
+    let password: String = password.split_whitespace().collect();
+    password_entry()?
+        .set_password(&password)
         .map_err(|e| format!("Không lưu được mật khẩu vào Windows Credential Manager: {e}"))
 }
 
-fn doc_mat_khau() -> KetQua<String> {
-    khoa_mat_khau()?
+fn read_password() -> AppResult<String> {
+    password_entry()?
         .get_password()
         .map_err(|_| "Chưa lưu mật khẩu ứng dụng trong trang Cấu hình".into())
 }
 
-pub fn co_mat_khau() -> bool {
-    doc_mat_khau().is_ok()
+pub fn has_password() -> bool {
+    read_password().is_ok()
 }
 
-pub fn kiem_tra_email(e: &str) -> KetQua<Address> {
+pub fn validate_email(e: &str) -> AppResult<Address> {
     e.trim()
         .parse()
         .map_err(|_| format!("Email không hợp lệ: {e}"))
 }
 
-pub fn ket_noi(host: &str, port: u16) -> KetQua<lettre::transport::smtp::SmtpTransportBuilder> {
-    // 465 là TLS ngay từ đầu; các cổng khác bắt buộc nâng cấp STARTTLS.
+pub fn connect(host: &str, port: u16) -> AppResult<lettre::transport::smtp::SmtpTransportBuilder> {
+    // 465 is TLS from the start; other ports must upgrade with STARTTLS.
     let b = if port == 465 {
         SmtpTransport::relay(host)
     } else {
         SmtpTransport::starttls_relay(host)
     };
-    Ok(b.map_err(loi)?
+    Ok(b.map_err(err_str)?
         .port(port)
         .timeout(Some(Duration::from_secs(20))))
 }
 
-pub fn gui(h: &CauHinh, toi: &[String], tieu_de: &str, chu: String, html: String) -> KetQua<()> {
-    if h.email_gui.is_empty() {
+pub fn send(h: &Settings, recipients: &[String], subject: &str, text: String, html: String) -> AppResult<()> {
+    if h.sender_email.is_empty() {
         return Err("Chưa cấu hình email gửi".into());
     }
-    if toi.is_empty() {
+    if recipients.is_empty() {
         return Err("Chưa có email nhận thông báo".into());
     }
-    let ten = (!h.ten_gui.trim().is_empty()).then(|| h.ten_gui.trim().to_string());
+    let sender = (!h.sender_name.trim().is_empty()).then(|| h.sender_name.trim().to_string());
     let mut m = Message::builder()
-        .from(Mailbox::new(ten, kiem_tra_email(&h.email_gui)?))
-        .subject(tieu_de);
-    for e in toi {
-        m = m.to(Mailbox::new(None, kiem_tra_email(e)?));
+        .from(Mailbox::new(sender, validate_email(&h.sender_email)?))
+        .subject(subject);
+    for e in recipients {
+        m = m.to(Mailbox::new(None, validate_email(e)?));
     }
     let m = m
-        .multipart(MultiPart::alternative_plain_html(chu, html))
-        .map_err(loi)?;
-    ket_noi(&h.smtp_host, h.smtp_port)?
-        .credentials(Credentials::new(h.email_gui.clone(), doc_mat_khau()?))
+        .multipart(MultiPart::alternative_plain_html(text, html))
+        .map_err(err_str)?;
+    connect(&h.smtp_host, h.smtp_port)?
+        .credentials(Credentials::new(h.sender_email.clone(), read_password()?))
         .build()
         .send(&m)
         .map(|_| ())
@@ -82,33 +82,33 @@ pub fn gui(h: &CauHinh, toi: &[String], tieu_de: &str, chu: String, html: String
         })
 }
 
-/// Email mặc định cộng email riêng của bản ghi, bỏ trùng.
-pub fn nguoi_nhan(h: &CauHinh, b: &BaoLanh) -> Vec<String> {
-    let mut ds: Vec<String> = vec![];
-    for e in h.email_nhan.iter().chain(&b.emails) {
-        if !ds.iter().any(|x| x.eq_ignore_ascii_case(e)) {
-            ds.push(e.clone());
+/// Default recipients plus the guarantee's own, without duplicates.
+pub fn recipients_for(h: &Settings, b: &Guarantee) -> Vec<String> {
+    let mut list: Vec<String> = vec![];
+    for e in h.recipients.iter().chain(&b.emails) {
+        if !list.iter().any(|x| x.eq_ignore_ascii_case(e)) {
+            list.push(e.clone());
         }
     }
-    ds
+    list
 }
 
-pub fn con_bao_nhieu(con_ngay: i64) -> String {
-    match con_ngay {
+pub fn days_left_text(days_left: i64) -> String {
+    match days_left {
         0 => "hết hạn hôm nay".into(),
         n if n > 0 => format!("còn {n} ngày là hết hạn"),
         n => format!("đã quá hạn {} ngày", -n),
     }
 }
 
-/// Viết ngày bằng chữ để người nhận không nhầm ngày với tháng.
-fn ngay_chu(s: &str) -> String {
-    doc_ngay(s)
+/// Dates are written out so that readers do not mix up day and month.
+fn long_date(s: &str) -> String {
+    parse_date(s)
         .map(|d| format!("ngày {} tháng {} năm {}", d.day(), d.month(), d.year()))
         .unwrap_or_default()
 }
 
-pub fn tien(n: i64) -> String {
+pub fn format_amount(n: i64) -> String {
     let s = n.to_string();
     let mut r = String::new();
     for (i, ch) in s.chars().enumerate() {
@@ -120,171 +120,171 @@ pub fn tien(n: i64) -> String {
     r
 }
 
-/// Tên ngắn gọn để nhận ra thư bảo lãnh trong tiêu đề và thông báo.
-pub fn ten_ngan(b: &BaoLanh) -> String {
-    let v: Vec<&str> = [&b.khach_hang, &b.du_an, &b.so_thu]
+/// Short name identifying a guarantee in subjects and notifications.
+pub fn short_name(b: &Guarantee) -> String {
+    let v: Vec<&str> = [&b.customer, &b.project, &b.guarantee_no]
         .into_iter()
         .map(|s| s.as_str())
         .filter(|s| !s.is_empty())
         .collect();
     if v.is_empty() {
-        b.so_hd.clone()
+        b.contract_no.clone()
     } else {
         v.join(" - ")
     }
 }
 
-fn thoat(s: &str) -> String {
+fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('\n', "<br>")
 }
 
-/// Trả về (tiêu đề, nội dung chữ, nội dung HTML).
-pub fn soan(n: &NhacDenHan) -> (String, String, String) {
-    let b = &n.bao_lanh;
-    let con = con_bao_nhieu(n.con_ngay);
-    let tieu_de = format!("[Nhắc bảo lãnh] {}: {con}", ten_ngan(b)).replace(['\r', '\n'], " ");
-    let mo_dau = format!(
-        "Thư bảo lãnh số {} {con} ({}).",
-        if b.so_thu.is_empty() { "(chưa có)" } else { &b.so_thu },
-        ngay_chu(&b.ngay_het_han)
+/// Returns (subject, plain text, HTML).
+pub fn compose(n: &DueReminder) -> (String, String, String) {
+    let b = &n.guarantee;
+    let remaining = days_left_text(n.days_left);
+    let subject = format!("[Nhắc bảo lãnh] {}: {remaining}", short_name(b)).replace(['\r', '\n'], " ");
+    let intro = format!(
+        "Thư bảo lãnh số {} {remaining} ({}).",
+        if b.guarantee_no.is_empty() { "(chưa có)" } else { &b.guarantee_no },
+        long_date(&b.expiry_date)
     );
-    let muc: Vec<(&str, String)> = [
-        ("Số HĐ", b.so_hd.clone()),
-        ("Khách hàng", b.khach_hang.clone()),
-        ("Dự án", b.du_an.clone()),
-        ("Loại bảo lãnh", crate::danh_muc::ten_da_chon(b, crate::danh_muc::LOAI_BAO_LANH)),
-        ("Ngân hàng phát hành", b.ngan_hang.clone()),
-        ("Số thư bảo lãnh", b.so_thu.clone()),
-        ("Ngày phát hành", b.ngay_phat_hanh.as_deref().map(ngay_chu).unwrap_or_default()),
-        ("Giá trị", tien(b.gia_tri)),
-        ("Ngày hết hạn", ngay_chu(&b.ngay_het_han)),
-        ("Có phải gia hạn không", if b.can_gia_han { "Có" } else { "Không" }.into()),
-        ("Ghi chú", b.ghi_chu.clone()),
+    let items: Vec<(&str, String)> = [
+        ("Số HĐ", b.contract_no.clone()),
+        ("Khách hàng", b.customer.clone()),
+        ("Dự án", b.project.clone()),
+        ("Loại bảo lãnh", crate::category::selected_names(b, crate::category::GUARANTEE_TYPE)),
+        ("Ngân hàng phát hành", b.bank.clone()),
+        ("Số thư bảo lãnh", b.guarantee_no.clone()),
+        ("Ngày phát hành", b.issue_date.as_deref().map(long_date).unwrap_or_default()),
+        ("Giá trị", format_amount(b.amount)),
+        ("Ngày hết hạn", long_date(&b.expiry_date)),
+        ("Có phải gia hạn không", if b.needs_renewal { "Có" } else { "Không" }.into()),
+        ("Ghi chú", b.note.clone()),
     ]
     .into_iter()
     .filter(|(_, v)| !v.is_empty())
     .collect();
 
-    let chu = format!(
-        "{mo_dau}\n\n{}\n",
-        muc.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
+    let text = format!(
+        "{intro}\n\n{}\n",
+        items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n")
     );
-    let dong: String = muc
+    let rows: String = items
         .iter()
         .map(|(k, v)| {
             format!(
                 "<tr><td style=\"padding:6px 16px 6px 0;color:#555;vertical-align:top\">{k}</td>\
                  <td style=\"padding:6px 0\">{}</td></tr>",
-                thoat(v)
+                escape_html(v)
             )
         })
         .collect();
     let html = format!(
         "<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222\">\
-         <p style=\"font-size:16px\"><b>{}</b></p><table style=\"border-collapse:collapse\">{dong}</table></div>",
-        thoat(&mo_dau)
+         <p style=\"font-size:16px\"><b>{}</b></p><table style=\"border-collapse:collapse\">{rows}</table></div>",
+        escape_html(&intro)
     );
-    (tieu_de, chu, html)
+    (subject, text, html)
 }
 
-/// Chia các lần nhắc thành từng email: những thư có cùng người nhận thì chung một email,
-/// để không gửi dồn hàng trăm email sau thời gian dài chưa gửi được.
-pub fn chia_email<'a>(h: &CauHinh, ds: &'a [NhacDenHan]) -> Vec<(Vec<String>, Vec<&'a NhacDenHan>)> {
-    let mut nhom: BTreeMap<Vec<String>, (Vec<String>, Vec<&NhacDenHan>)> = BTreeMap::new();
-    for n in ds {
-        let toi = nguoi_nhan(h, &n.bao_lanh);
-        let mut khoa: Vec<String> = toi.iter().map(|e| e.to_lowercase()).collect();
-        khoa.sort();
-        nhom.entry(khoa).or_insert_with(|| (toi, vec![])).1.push(n);
+/// Groups reminders into emails: guarantees with the same recipients share one email, to avoid
+/// sending hundreds at once after a long time without being able to send.
+pub fn group_emails<'a>(h: &Settings, list: &'a [DueReminder]) -> Vec<(Vec<String>, Vec<&'a DueReminder>)> {
+    let mut groups: BTreeMap<Vec<String>, (Vec<String>, Vec<&DueReminder>)> = BTreeMap::new();
+    for n in list {
+        let recipients = recipients_for(h, &n.guarantee);
+        let mut key: Vec<String> = recipients.iter().map(|e| e.to_lowercase()).collect();
+        key.sort();
+        groups.entry(key).or_insert_with(|| (recipients, vec![])).1.push(n);
     }
-    nhom.into_values().collect()
+    groups.into_values().collect()
 }
 
-/// Số dòng tối đa trong email tổng hợp.
-const DONG_TOI_DA: usize = 100;
+/// Maximum number of rows in a digest email.
+const MAX_ROWS: usize = 100;
 
-/// Email tổng hợp nhiều thư bảo lãnh. Trả về giống `soan`.
-pub fn soan_tong_hop(ds: &[&NhacDenHan]) -> (String, String, String) {
-    let (mut con, mut qua): (Vec<&NhacDenHan>, Vec<&NhacDenHan>) = ds.iter().partition(|n| n.con_ngay >= 0);
-    con.sort_by_key(|n| n.con_ngay);
-    qua.sort_by_key(|n| -n.con_ngay);
+/// Digest email for several guarantees. Returns the same as `compose`.
+pub fn compose_digest(list: &[&DueReminder]) -> (String, String, String) {
+    let (mut upcoming, mut overdue): (Vec<&DueReminder>, Vec<&DueReminder>) = list.iter().partition(|n| n.days_left >= 0);
+    upcoming.sort_by_key(|n| n.days_left);
+    overdue.sort_by_key(|n| -n.days_left);
 
-    let mo_dau = format!("Có {} thư bảo lãnh cần chú ý.", ds.len());
-    let tieu_de = match con.first() {
-        Some(n) => format!("[Nhắc bảo lãnh] {} thư cần chú ý, gần nhất {}", ds.len(), con_bao_nhieu(n.con_ngay)),
-        None => format!("[Nhắc bảo lãnh] {} thư đã quá hạn", ds.len()),
+    let intro = format!("Có {} thư bảo lãnh cần chú ý.", list.len());
+    let subject = match upcoming.first() {
+        Some(n) => format!("[Nhắc bảo lãnh] {} thư cần chú ý, gần nhất {}", list.len(), days_left_text(n.days_left)),
+        None => format!("[Nhắc bảo lãnh] {} thư đã quá hạn", list.len()),
     };
-    let mut chu = format!("{mo_dau}\n");
+    let mut text = format!("{intro}\n");
     let mut html = format!(
         "<div style=\"font-family:Arial,sans-serif;font-size:14px;color:#222\">\
-         <p style=\"font-size:16px\"><b>{mo_dau}</b></p>"
+         <p style=\"font-size:16px\"><b>{intro}</b></p>"
     );
-    const O: &str = "border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top";
-    const COT: [&str; 9] = [
+    const CELL_STYLE: &str = "border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top";
+    const COLUMNS: [&str; 9] = [
         "Thời hạn", "Ngày hết hạn", "Khách hàng", "Dự án", "Số HĐ", "Số thư bảo lãnh", "Ngân hàng", "Giá trị", "Gia hạn",
     ];
-    let mut cho = DONG_TOI_DA;
-    for (ten, nhom) in [("Chưa hết hạn", con), ("Đã quá hạn", qua)] {
-        let hien = &nhom[..nhom.len().min(cho)];
-        cho -= hien.len();
-        if hien.is_empty() {
+    let mut rows_left = MAX_ROWS;
+    for (heading, entries) in [("Chưa hết hạn", upcoming), ("Đã quá hạn", overdue)] {
+        let shown = &entries[..entries.len().min(rows_left)];
+        rows_left -= shown.len();
+        if shown.is_empty() {
             continue;
         }
-        chu += &format!("\n{ten} ({} thư)\n", nhom.len());
+        text += &format!("\n{heading} ({} thư)\n", entries.len());
         html += &format!(
-            "<p><b>{ten} ({} thư)</b></p><table style=\"border-collapse:collapse;font-size:13px\"><tr>",
-            nhom.len()
+            "<p><b>{heading} ({} thư)</b></p><table style=\"border-collapse:collapse;font-size:13px\"><tr>",
+            entries.len()
         );
-        for t in COT {
-            html += &format!("<th style=\"{O};background:#eef3e2\">{t}</th>");
+        for t in COLUMNS {
+            html += &format!("<th style=\"{CELL_STYLE};background:#eef3e2\">{t}</th>");
         }
         html += "</tr>";
-        for n in hien {
-            let b = &n.bao_lanh;
-            let o = [
-                con_bao_nhieu(n.con_ngay),
-                ngay_chu(&b.ngay_het_han),
-                b.khach_hang.clone(),
-                b.du_an.clone(),
-                b.so_hd.clone(),
-                b.so_thu.clone(),
-                b.ngan_hang.clone(),
-                tien(b.gia_tri),
-                if b.can_gia_han { "Có" } else { "Không" }.into(),
+        for n in shown {
+            let b = &n.guarantee;
+            let cells = [
+                days_left_text(n.days_left),
+                long_date(&b.expiry_date),
+                b.customer.clone(),
+                b.project.clone(),
+                b.contract_no.clone(),
+                b.guarantee_no.clone(),
+                b.bank.clone(),
+                format_amount(b.amount),
+                if b.needs_renewal { "Có" } else { "Không" }.into(),
             ];
-            chu += &format!("- {}: {} ({})\n", ten_ngan(b), o[0], o[1]);
+            text += &format!("- {}: {} ({})\n", short_name(b), cells[0], cells[1]);
             html += "<tr>";
-            for v in &o {
-                html += &format!("<td style=\"{O}\">{}</td>", thoat(v));
+            for v in &cells {
+                html += &format!("<td style=\"{CELL_STYLE}\">{}</td>", escape_html(v));
             }
             html += "</tr>";
         }
         html += "</table>";
     }
-    if ds.len() > DONG_TOI_DA {
-        let them = format!("Và {} thư khác, xem trong ứng dụng.", ds.len() - DONG_TOI_DA);
-        chu += &format!("\n{them}\n");
-        html += &format!("<p>{them}</p>");
+    if list.len() > MAX_ROWS {
+        let more = format!("Và {} thư khác, xem trong ứng dụng.", list.len() - MAX_ROWS);
+        text += &format!("\n{more}\n");
+        html += &format!("<p>{more}</p>");
     }
     html += "</div>";
-    (tieu_de, chu, html)
+    (subject, text, html)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn nhac(id: i64, con_ngay: i64, emails: &[&str]) -> NhacDenHan {
-        NhacDenHan {
+    fn due_in(id: i64, days_left: i64, emails: &[&str]) -> DueReminder {
+        DueReminder {
             id,
-            so_lan_thu: 0,
-            con_ngay,
-            bao_lanh: BaoLanh {
-                khach_hang: format!("KH<{id}>"),
-                ngay_het_han: "2027-01-20".into(),
+            attempts: 0,
+            days_left,
+            guarantee: Guarantee {
+                customer: format!("KH<{id}>"),
+                expiry_date: "2027-01-20".into(),
                 emails: emails.iter().map(|e| e.to_string()).collect(),
                 ..Default::default()
             },
@@ -292,93 +292,93 @@ mod tests {
     }
 
     #[test]
-    fn nhieu_thu_cung_nguoi_nhan_gop_mot_email() {
+    fn same_recipients_share_one_email() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::khoi_tao(&c).unwrap();
-        let mut h = crate::db::doc_cau_hinh(&c).unwrap();
-        h.email_nhan = vec!["a@b.vn".into()];
+        crate::db::init_schema(&c).unwrap();
+        let mut h = crate::db::load_settings(&c).unwrap();
+        h.recipients = vec!["a@b.vn".into()];
 
-        // Từ 2 thư đã gộp.
-        let ds = [nhac(1, 5, &[]), nhac(2, 5, &[])];
-        assert_eq!(chia_email(&h, &ds[..1]).len(), 1);
-        assert_eq!(chia_email(&h, &ds).len(), 1);
+        // Grouped from 2 guarantees on.
+        let list = [due_in(1, 5, &[]), due_in(2, 5, &[])];
+        assert_eq!(group_emails(&h, &list[..1]).len(), 1);
+        assert_eq!(group_emails(&h, &list).len(), 1);
 
-        // Khác người nhận thì không chung email; khác thứ tự hay chữ hoa vẫn là cùng người nhận.
-        let mut ds: Vec<_> = (1..=300).map(|i| nhac(i, 5, &[])).collect();
-        ds.extend((301..=302).map(|i| nhac(i, 5, &["x@b.vn", "y@b.vn"])));
-        ds.extend((303..=304).map(|i| nhac(i, 5, &["Y@b.vn", "x@b.vn"])));
-        ds.push(nhac(305, 5, &["rieng@b.vn"]));
-        let kq = chia_email(&h, &ds);
-        let mut co: Vec<_> = kq.iter().map(|(t, n)| (n.len(), t.len())).collect();
-        co.sort();
-        assert_eq!(co, [(1, 2), (4, 3), (300, 1)]);
+        // Different recipients never share an email; order and letter case do not matter.
+        let mut list: Vec<_> = (1..=300).map(|i| due_in(i, 5, &[])).collect();
+        list.extend((301..=302).map(|i| due_in(i, 5, &["x@b.vn", "y@b.vn"])));
+        list.extend((303..=304).map(|i| due_in(i, 5, &["Y@b.vn", "x@b.vn"])));
+        list.push(due_in(305, 5, &["rieng@b.vn"]));
+        let result = group_emails(&h, &list);
+        let mut sizes: Vec<_> = result.iter().map(|(t, n)| (n.len(), t.len())).collect();
+        sizes.sort();
+        assert_eq!(sizes, [(1, 2), (4, 3), (300, 1)]);
     }
 
     #[test]
-    fn email_tong_hop_xep_gan_het_han_truoc() {
-        let ds = [nhac(1, -9, &[]), nhac(2, 8, &[]), nhac(3, 0, &[]), nhac(4, -1, &[])];
-        let (t, c, h) = soan_tong_hop(&ds.iter().collect::<Vec<_>>());
+    fn digest_lists_nearest_expiry_first() {
+        let list = [due_in(1, -9, &[]), due_in(2, 8, &[]), due_in(3, 0, &[]), due_in(4, -1, &[])];
+        let (t, c, h) = compose_digest(&list.iter().collect::<Vec<_>>());
         assert_eq!(t, "[Nhắc bảo lãnh] 4 thư cần chú ý, gần nhất hết hạn hôm nay");
-        let vi_tri: Vec<_> = [3, 2, 4, 1].iter().map(|i| c.find(&format!("KH<{i}>")).unwrap()).collect();
-        assert!(vi_tri.is_sorted());
+        let positions: Vec<_> = [3, 2, 4, 1].iter().map(|i| c.find(&format!("KH<{i}>")).unwrap()).collect();
+        assert!(positions.is_sorted());
         assert!(h.contains("KH&lt;1&gt;") && !h.contains("KH<") && !c.contains("thư khác"));
 
-        // Quá 100 dòng thì cắt phần quá hạn trước.
-        let ds: Vec<_> = (1..=130).map(|i| nhac(i, if i <= 90 { 5 } else { -5 }, &[])).collect();
-        let (_, c, h) = soan_tong_hop(&ds.iter().collect::<Vec<_>>());
+        // Above 100 rows, overdue ones are cut first.
+        let list: Vec<_> = (1..=130).map(|i| due_in(i, if i <= 90 { 5 } else { -5 }, &[])).collect();
+        let (_, c, h) = compose_digest(&list.iter().collect::<Vec<_>>());
         assert_eq!((c.matches("KH<").count(), h.matches("KH&lt;").count()), (100, 100));
         assert!(c.contains("Chưa hết hạn (90 thư)") && c.contains("Đã quá hạn (40 thư)"));
         assert!(c.contains("Và 30 thư khác"));
 
-        let ds: Vec<_> = (1..=4).map(|i| nhac(i, -i, &[])).collect();
-        let (t, c, _) = soan_tong_hop(&ds.iter().collect::<Vec<_>>());
+        let list: Vec<_> = (1..=4).map(|i| due_in(i, -i, &[])).collect();
+        let (t, c, _) = compose_digest(&list.iter().collect::<Vec<_>>());
         assert!(t.ends_with("4 thư đã quá hạn") && !c.contains("Chưa hết hạn"));
-        if let Ok(f) = std::env::var("XEM_EMAIL") {
-            let ds: Vec<_> = (1..=9).map(|i| nhac(i, i - 4, &[])).collect();
-            std::fs::write(f, soan_tong_hop(&ds.iter().collect::<Vec<_>>()).2).unwrap();
+        if let Ok(f) = std::env::var("SAMPLE_EMAIL") {
+            let list: Vec<_> = (1..=9).map(|i| due_in(i, i - 4, &[])).collect();
+            std::fs::write(f, compose_digest(&list.iter().collect::<Vec<_>>()).2).unwrap();
         }
     }
 
     #[test]
-    fn noi_dung_theo_so_ngay() {
-        let mut n = NhacDenHan {
+    fn text_depends_on_days_left() {
+        let mut n = DueReminder {
             id: 1,
-            so_lan_thu: 0,
-            con_ngay: 3,
-            bao_lanh: BaoLanh {
-                khach_hang: "REICH <A&B>".into(),
-                so_thu: "MD1".into(),
-                gia_tri: 1158828509,
-                ngay_het_han: "2027-01-20".into(),
+            attempts: 0,
+            days_left: 3,
+            guarantee: Guarantee {
+                customer: "REICH <A&B>".into(),
+                guarantee_no: "MD1".into(),
+                amount: 1158828509,
+                expiry_date: "2027-01-20".into(),
                 ..Default::default()
             },
         };
-        let (t, c, h) = soan(&n);
+        let (t, c, h) = compose(&n);
         assert!(t.ends_with("còn 3 ngày là hết hạn"));
         assert!(c.contains("1,158,828,509") && c.contains("ngày 20 tháng 1 năm 2027"));
         assert!(h.contains("REICH &lt;A&amp;B&gt;"));
-        n.con_ngay = 0;
-        assert!(soan(&n).0.ends_with("hết hạn hôm nay"));
-        n.con_ngay = -2;
-        assert!(soan(&n).0.ends_with("đã quá hạn 2 ngày"));
+        n.days_left = 0;
+        assert!(compose(&n).0.ends_with("hết hạn hôm nay"));
+        n.days_left = -2;
+        assert!(compose(&n).0.ends_with("đã quá hạn 2 ngày"));
     }
 
     #[test]
-    fn email_trung_chi_nhan_mot_lan() {
+    fn duplicate_address_receives_once() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
-        crate::db::khoi_tao(&c).unwrap();
-        let mut h = crate::db::doc_cau_hinh(&c).unwrap();
-        h.email_nhan = vec!["a@b.vn".into(), "c@d.vn".into()];
-        let b = BaoLanh { emails: vec!["a@b.vn".into(), "C@D.vn".into(), "rieng@b.vn".into()], ..Default::default() };
-        assert_eq!(nguoi_nhan(&h, &b), ["a@b.vn", "c@d.vn", "rieng@b.vn"]);
+        crate::db::init_schema(&c).unwrap();
+        let mut h = crate::db::load_settings(&c).unwrap();
+        h.recipients = vec!["a@b.vn".into(), "c@d.vn".into()];
+        let b = Guarantee { emails: vec!["a@b.vn".into(), "C@D.vn".into(), "rieng@b.vn".into()], ..Default::default() };
+        assert_eq!(recipients_for(&h, &b), ["a@b.vn", "c@d.vn", "rieng@b.vn"]);
     }
 
-    /// Cần mạng: cargo test -- --ignored. Chỉ bắt tay TLS, không đăng nhập.
+    /// Needs network: cargo test -- --ignored. Only does the TLS handshake, no login.
     #[test]
     #[ignore]
-    fn bat_tay_gmail() {
+    fn gmail_handshake() {
         for port in [587, 465] {
-            assert!(ket_noi("smtp.gmail.com", port).unwrap().build().test_connection().unwrap());
+            assert!(connect("smtp.gmail.com", port).unwrap().build().test_connection().unwrap());
         }
     }
 }

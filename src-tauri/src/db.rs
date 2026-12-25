@@ -1,6 +1,10 @@
-//! Lưu trữ SQLite: bản ghi bảo lãnh, lịch nhắc và cài đặt.
+//! SQLite storage: guarantees, reminders and settings.
+//!
+//! Table and column names and status codes are Vietnamese because files of released versions use
+//! them. Main tables: `bao_lanh` guarantees, `luu_tru` deleted guarantees, `nhac` reminders,
+//! `cai_dat` settings, `danh_muc` categories.
 
-use crate::danh_muc;
+use crate::category;
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime};
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value;
@@ -8,122 +12,127 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub type KetQua<T> = Result<T, String>;
+pub type AppResult<T> = Result<T, String>;
 
-pub fn loi(e: impl std::fmt::Display) -> String {
+pub fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-pub const DINH_DANG_GIO: &str = "%Y-%m-%dT%H:%M";
+pub const DATETIME_FORMAT: &str = "%Y-%m-%dT%H:%M";
 
-/// Thời điểm hiện tại theo giờ máy. Chuỗi dạng này so sánh được theo thứ tự từ điển.
-pub fn bay_gio() -> String {
-    Local::now().format(DINH_DANG_GIO).to_string()
+/// Current local time. Strings in this format sort chronologically.
+pub fn now_text() -> String {
+    Local::now().format(DATETIME_FORMAT).to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct BaoLanh {
+pub struct Guarantee {
     pub id: i64,
-    pub so_hd: String,
-    pub khach_hang: String,
-    pub du_an: String,
-    /// Các giá trị đã chọn theo từng danh mục, ví dụ "loai_bao_lanh".
-    pub danh_muc: danh_muc::DanhMucCuaThu,
-    pub ngan_hang: String,
-    pub so_thu: String,
-    pub ngay_phat_hanh: Option<String>,
-    pub gia_tri: i64,
-    /// Đơn vị phần trăm, ví dụ 10.0 là 10%.
-    pub ty_le_ky_quy: f64,
-    pub ngay_het_han: String,
-    pub can_gia_han: bool,
-    /// Cột "Ngày nhắc gia hạn": tính từ lịch nhắc khi đọc, không dùng khi lưu.
-    pub ngay_nhac_gia_han: Option<String>,
-    pub ghi_chu: String,
+    pub contract_no: String,
+    pub customer: String,
+    pub project: String,
+    /// Selected values by category key, for example "loai_bao_lanh".
+    pub categories: category::GuaranteeCategories,
+    pub bank: String,
+    pub guarantee_no: String,
+    pub issue_date: Option<String>,
+    pub amount: i64,
+    /// In percent: 10.0 is 10%.
+    pub deposit_rate: f64,
+    pub expiry_date: String,
+    pub needs_renewal: bool,
+    /// Date and time shown as "Ngày nhắc gia hạn": computed from the reminders when reading, ignored when saving.
+    pub next_reminder_at: Option<String>,
+    pub note: String,
     pub emails: Vec<String>,
-    pub nhac: Vec<Nhac>,
-    /// Chỉ có ở bản ghi trong tab Đã xóa.
-    pub xoa_luc: Option<String>,
+    pub reminders: Vec<Reminder>,
+    /// Only set on deleted guarantees.
+    pub deleted_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Nhac {
+pub struct Reminder {
     pub id: i64,
-    pub thoi_diem: String,
-    pub mail_tt: String,
-    pub mail_loi: Option<String>,
-    pub dialog_tt: String,
+    // Aliases: keys of the JSON stored in the `luu_tru.nhac` column.
+    #[serde(alias = "thoi_diem")]
+    pub remind_at: String,
+    #[serde(alias = "mail_tt")]
+    pub mail_status: String,
+    #[serde(alias = "mail_loi")]
+    pub mail_error: Option<String>,
+    #[serde(alias = "dialog_tt")]
+    pub dialog_status: String,
 }
 
-/// Một lần nhắc kèm bản ghi của nó.
+/// A reminder together with its guarantee.
 #[derive(Debug, Clone, Serialize)]
-pub struct NhacDenHan {
+pub struct DueReminder {
     pub id: i64,
-    pub so_lan_thu: i64,
-    pub con_ngay: i64,
-    pub bao_lanh: BaoLanh,
+    pub attempts: i64,
+    pub days_left: i64,
+    pub guarantee: Guarantee,
 }
 
-/// Phiên bản cấu trúc dữ liệu, ghi trong `user_version` của file. Đổi cấu trúc thì tăng số này và
-/// thêm một bước vào `nang_cap`; mỗi file chỉ đi qua mỗi bước một lần.
-const PHIEN_BAN: i64 = 1;
+/// Schema version, stored in the file's `user_version`. To change the schema, increase it and add a
+/// step to `migrate`; each file goes through each step only once.
+const SCHEMA_VERSION: i64 = 1;
 
-pub fn mo(duong_dan: &std::path::Path) -> KetQua<Connection> {
-    let c = Connection::open(duong_dan).map_err(loi)?;
-    let v = phien_ban(&c)?;
-    let co_du_lieu: bool =
-        c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name='bao_lanh')", [], |r| r.get(0)).map_err(loi)?;
-    if v < PHIEN_BAN && co_du_lieu {
-        // Không ghi đè bản sao của lần nâng cấp trước.
-        let ten = format!("du-lieu-truoc-nang-cap-{}.db", Local::now().format("%Y%m%d-%H%M%S"));
-        let sao = duong_dan.with_file_name(ten);
-        c.execute("VACUUM INTO ?1", [sao.to_string_lossy()])
+pub fn open_db(path: &std::path::Path) -> AppResult<Connection> {
+    let c = Connection::open(path).map_err(err_str)?;
+    let v = schema_version(&c)?;
+    let has_data: bool =
+        c.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name='bao_lanh')", [], |r| r.get(0)).map_err(err_str)?;
+    if v < SCHEMA_VERSION && has_data {
+        // Do not overwrite the backup of a previous upgrade.
+        let file_name = format!("du-lieu-truoc-nang-cap-{}.db", Local::now().format("%Y%m%d-%H%M%S"));
+        let backup = path.with_file_name(file_name);
+        c.execute("VACUUM INTO ?1", [backup.to_string_lossy()])
             .map_err(|e| format!("Không sao lưu được dữ liệu trước khi nâng cấp: {e}"))?;
     }
-    khoi_tao(&c)?;
+    init_schema(&c)?;
     Ok(c)
 }
 
-fn phien_ban(c: &Connection) -> KetQua<i64> {
-    c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(loi)
+fn schema_version(c: &Connection) -> AppResult<i64> {
+    c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(err_str)
 }
 
-/// Chuẩn bị kết nối và nâng cấp file cũ nếu cần.
-pub fn khoi_tao(c: &Connection) -> KetQua<()> {
+/// Prepares the connection and upgrades old files if needed.
+pub fn init_schema(c: &Connection) -> AppResult<()> {
     c.create_scalar_function(
         "bo_dau",
         1,
         FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |x| Ok(crate::excel::rut_gon(&x.get::<Option<String>>(0)?.unwrap_or_default())),
+        |x| Ok(crate::excel::simplify(&x.get::<Option<String>>(0)?.unwrap_or_default())),
     )
-    .map_err(loi)?;
-    c.execute_batch("PRAGMA foreign_keys = ON;").map_err(loi)?;
-    nang_cap(c)?;
-    danh_muc::them_danh_muc_moi(c)
+    .map_err(err_str)?;
+    c.execute_batch("PRAGMA foreign_keys = ON;").map_err(err_str)?;
+    migrate(c)?;
+    category::seed_new_categories(c)
 }
 
-/// Cả bước nâng cấp nằm trong một giao dịch: hỏng giữa chừng thì file trở về như cũ.
-fn nang_cap(c: &Connection) -> KetQua<()> {
-    let v = phien_ban(c)?;
-    if v > PHIEN_BAN {
+/// The whole upgrade is one transaction: if it fails halfway the file is left unchanged.
+fn migrate(c: &Connection) -> AppResult<()> {
+    let v = schema_version(c)?;
+    if v > SCHEMA_VERSION {
         return Err("Dữ liệu được tạo bởi phiên bản ứng dụng mới hơn. Hãy cài bản mới nhất.".into());
     }
-    if v == PHIEN_BAN {
+    if v == SCHEMA_VERSION {
         return Ok(());
     }
-    let tx = c.unchecked_transaction().map_err(loi)?;
+    let tx = c.unchecked_transaction().map_err(err_str)?;
     if v < 1 {
-        tao_bang_goc(&tx)?;
-        danh_muc::nang_cap_1(&tx)?;
+        create_base_tables(&tx)?;
+        category::migrate_v1(&tx)?;
     }
-    tx.pragma_update(None, "user_version", PHIEN_BAN).map_err(loi)?;
-    tx.commit().map_err(loi)
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION).map_err(err_str)?;
+    tx.commit().map_err(err_str)
 }
 
-/// Cấu trúc trước khi có số phiên bản. Giữ nguyên để file mới và file cũ đi cùng một đường.
-pub fn tao_bang_goc(c: &Connection) -> KetQua<()> {
+/// Schema from before versioning. Kept as is so that new and old files follow the same path.
+pub fn create_base_tables(c: &Connection) -> AppResult<()> {
     // mail_tt:   cho | da_gui | loi | that_bai | gop | bo_qua
     // dialog_tt: cho | dang_hien | nhac_lai | da_xem | gop | bo_qua
     c.execute_batch(
@@ -149,7 +158,7 @@ pub fn tao_bang_goc(c: &Connection) -> KetQua<()> {
          DROP INDEX IF EXISTS nhac_thoi_diem;
          CREATE INDEX IF NOT EXISTS nhac_mail ON nhac(mail_tt, thoi_diem);
          CREATE INDEX IF NOT EXISTS nhac_dialog ON nhac(dialog_tt, thoi_diem);
-         -- Bản ghi đã xóa, tách khỏi bảng chính. nhac là JSON để khôi phục nguyên lịch.
+         -- Deleted guarantees, separate from the main table. nhac is JSON so the schedule can be restored.
          CREATE TABLE IF NOT EXISTS luu_tru (
             id INTEGER PRIMARY KEY,
             so_hd TEXT NOT NULL, khach_hang TEXT NOT NULL, du_an TEXT NOT NULL,
@@ -161,218 +170,223 @@ pub fn tao_bang_goc(c: &Connection) -> KetQua<()> {
          CREATE INDEX IF NOT EXISTS luu_tru_xoa_luc ON luu_tru(xoa_luc);
          CREATE TABLE IF NOT EXISTS cai_dat (khoa TEXT PRIMARY KEY, gia_tri TEXT NOT NULL);",
     )
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-// ---------- Bản ghi ----------
+// ---------- Guarantees ----------
 
-const COT: &str = const_format::concatcp!(
-    "b.id, b.so_hd, b.khach_hang, b.du_an, ", danh_muc::COT_DA_CHON, ", b.ngan_hang, b.so_thu,
+const COLUMNS: &str = const_format::concatcp!(
+    "b.id, b.so_hd, b.khach_hang, b.du_an, ", category::SELECTED_COLUMN, ", b.ngan_hang, b.so_thu,
     b.ngay_phat_hanh, b.gia_tri, b.ty_le_ky_quy, b.ngay_het_han, b.can_gia_han,
     b.ghi_chu, b.emails"
 );
-const SO_COT: usize = 14;
+const COLUMN_COUNT: usize = 14;
 
-fn doc_dong(r: &Row) -> rusqlite::Result<BaoLanh> {
+fn read_row(r: &Row) -> rusqlite::Result<Guarantee> {
     let emails: String = r.get(13)?;
-    Ok(BaoLanh {
+    Ok(Guarantee {
         id: r.get(0)?,
-        so_hd: r.get(1)?,
-        khach_hang: r.get(2)?,
-        du_an: r.get(3)?,
-        danh_muc: danh_muc::doc_da_chon(&r.get::<_, String>(4)?),
-        ngan_hang: r.get(5)?,
-        so_thu: r.get(6)?,
-        ngay_phat_hanh: r.get(7)?,
-        gia_tri: r.get(8)?,
-        ty_le_ky_quy: r.get(9)?,
-        ngay_het_han: r.get(10)?,
-        can_gia_han: r.get(11)?,
-        ngay_nhac_gia_han: None,
-        ghi_chu: r.get(12)?,
+        contract_no: r.get(1)?,
+        customer: r.get(2)?,
+        project: r.get(3)?,
+        categories: category::parse_selected(&r.get::<_, String>(4)?),
+        bank: r.get(5)?,
+        guarantee_no: r.get(6)?,
+        issue_date: r.get(7)?,
+        amount: r.get(8)?,
+        deposit_rate: r.get(9)?,
+        expiry_date: r.get(10)?,
+        needs_renewal: r.get(11)?,
+        next_reminder_at: None,
+        note: r.get(12)?,
         emails: serde_json::from_str(&emails).unwrap_or_default(),
-        nhac: vec![],
-        xoa_luc: None,
+        reminders: vec![],
+        deleted_at: None,
     })
 }
 
-/// Đọc thêm sau `COT` với bảng `luu_tru`.
-const COT_DA_XOA: &str = ", b.xoa_luc, b.nhac";
+/// Read after `COLUMNS` for table `luu_tru`.
+const DELETED_COLUMNS: &str = ", b.xoa_luc, b.nhac";
 
-fn doc_dong_da_xoa(r: &Row, bay_gio: &str) -> rusqlite::Result<BaoLanh> {
-    let mut b = doc_dong(r)?;
-    b.xoa_luc = r.get(SO_COT)?;
-    b.nhac = serde_json::from_str(&r.get::<_, String>(SO_COT + 1)?).unwrap_or_default();
-    b.ngay_nhac_gia_han = ngay_nhac(&b.nhac, bay_gio);
+fn read_deleted_row(r: &Row, now_text: &str) -> rusqlite::Result<Guarantee> {
+    let mut b = read_row(r)?;
+    b.deleted_at = r.get(COLUMN_COUNT)?;
+    b.reminders = serde_json::from_str(&r.get::<_, String>(COLUMN_COUNT + 1)?).unwrap_or_default();
+    b.next_reminder_at = next_reminder(&b.reminders, now_text);
     Ok(b)
 }
 
-/// Gắn lịch nhắc và ngày nhắc sắp tới vào từng bản ghi.
-fn kem_nhac(c: &Connection, mut ds: Vec<BaoLanh>) -> KetQua<Vec<BaoLanh>> {
-    let nay = bay_gio();
+/// Attaches the reminders and the next reminder time to each guarantee.
+fn attach_reminders(c: &Connection, mut list: Vec<Guarantee>) -> AppResult<Vec<Guarantee>> {
+    let now = now_text();
     let mut st = c
         .prepare(
             "SELECT id, thoi_diem, mail_tt, mail_loi, dialog_tt
              FROM nhac WHERE bao_lanh_id=?1 ORDER BY thoi_diem",
         )
-        .map_err(loi)?;
-    for b in &mut ds {
-        b.nhac = st
+        .map_err(err_str)?;
+    for b in &mut list {
+        b.reminders = st
             .query_map([b.id], |r| {
-                Ok(Nhac {
+                Ok(Reminder {
                     id: r.get(0)?,
-                    thoi_diem: r.get(1)?,
-                    mail_tt: r.get(2)?,
-                    mail_loi: r.get(3)?,
-                    dialog_tt: r.get(4)?,
+                    remind_at: r.get(1)?,
+                    mail_status: r.get(2)?,
+                    mail_error: r.get(3)?,
+                    dialog_status: r.get(4)?,
                 })
             })
-            .map_err(loi)?
+            .map_err(err_str)?
             .collect::<Result<_, _>>()
-            .map_err(loi)?;
-        b.ngay_nhac_gia_han = ngay_nhac(&b.nhac, &nay);
+            .map_err(err_str)?;
+        b.next_reminder_at = next_reminder(&b.reminders, &now);
     }
-    Ok(ds)
+    Ok(list)
 }
 
-/// Gần hết hạn nhất lên đầu.
-const THU_TU: &str = "ORDER BY b.ngay_het_han, b.id DESC";
+/// Nearest expiry first.
+const DEFAULT_ORDER: &str = "ORDER BY b.ngay_het_han, b.id DESC";
 
-/// Toàn bộ sổ, dùng cho nhập và xuất Excel. Giao diện dùng `trang_danh_sach`.
-pub fn danh_sach(c: &Connection) -> KetQua<Vec<BaoLanh>> {
-    // Một giao dịch đọc cho cả sổ, nếu không SQLite khóa và mở khóa file lại ở từng thư.
-    let c = &c.unchecked_transaction().map_err(loi)?;
-    let ds = c
-        .prepare(&format!("SELECT {COT} FROM bao_lanh b {THU_TU}"))
-        .map_err(loi)?
-        .query_map([], doc_dong)
-        .map_err(loi)?
+/// The whole list, for Excel import and export. The UI uses `list_page`.
+pub fn all_guarantees(c: &Connection) -> AppResult<Vec<Guarantee>> {
+    // One read transaction for everything, otherwise SQLite locks and unlocks the file for each guarantee.
+    let c = &c.unchecked_transaction().map_err(err_str)?;
+    let list = c
+        .prepare(&format!("SELECT {COLUMNS} FROM bao_lanh b {DEFAULT_ORDER}"))
+        .map_err(err_str)?
+        .query_map([], read_row)
+        .map_err(err_str)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(loi)?;
-    kem_nhac(c, ds)
+        .map_err(err_str)?;
+    attach_reminders(c, list)
 }
 
-pub fn theo_ids(c: &Connection, ids: &[i64], da_xoa: bool) -> KetQua<Vec<BaoLanh>> {
-    let (bang, them) = if da_xoa { ("luu_tru", COT_DA_XOA) } else { ("bao_lanh", "") };
-    let nay = bay_gio();
+pub fn get_by_ids(c: &Connection, ids: &[i64], is_deleted: bool) -> AppResult<Vec<Guarantee>> {
+    let (table, extra) = if is_deleted { ("luu_tru", DELETED_COLUMNS) } else { ("bao_lanh", "") };
+    let now = now_text();
     let mut st = c
-        .prepare(&format!("SELECT {COT}{them} FROM {bang} b WHERE b.id=?1"))
-        .map_err(loi)?;
-    let mut ds = vec![];
+        .prepare(&format!("SELECT {COLUMNS}{extra} FROM {table} b WHERE b.id=?1"))
+        .map_err(err_str)?;
+    let mut list = vec![];
     for id in ids {
-        let b = st.query_row([id], |r| if da_xoa { doc_dong_da_xoa(r, &nay) } else { doc_dong(r) });
-        ds.extend(b.optional().map_err(loi)?);
+        let b = st.query_row([id], |r| if is_deleted { read_deleted_row(r, &now) } else { read_row(r) });
+        list.extend(b.optional().map_err(err_str)?);
     }
-    if da_xoa { Ok(ds) } else { kem_nhac(c, ds) }
+    if is_deleted { Ok(list) } else { attach_reminders(c, list) }
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct Loc {
-    pub chu: String,
-    pub tu: String,
-    pub den: String,
-    /// Id các giá trị danh mục được tick, 0 là thư chưa chọn giá trị nào. Không có thì không lọc.
-    pub chon: Option<Vec<i64>>,
+pub struct ColumnFilter {
+    pub text: String,
+    pub from: String,
+    pub to: String,
+    /// Ids of the ticked category values, 0 for guarantees without a value. None means no filter.
+    pub selected: Option<Vec<i64>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
-pub struct TruyVan {
-    /// "con" (còn hạn), "het" (hết hạn) hoặc "xoa" (đã xóa).
+pub struct ListQuery {
+    /// "active", "expired" or "deleted".
     pub tab: String,
-    /// Cột sắp xếp; rỗng là mặc định của tab.
-    pub sap: String,
-    pub giam: bool,
-    pub loc: BTreeMap<String, Loc>,
-    pub trang: i64,
-    pub so_dong: i64,
+    /// Sort column; empty for the tab's default order.
+    pub sort: String,
+    pub desc: bool,
+    pub filters: BTreeMap<String, ColumnFilter>,
+    pub page: i64,
+    pub page_size: i64,
 }
 
 #[derive(Debug, Serialize)]
-pub struct TrangDanhSach {
-    pub dong: Vec<BaoLanh>,
-    /// Trang thực tế, có thể nhỏ hơn trang yêu cầu khi dữ liệu ít đi.
-    pub trang: i64,
-    pub tong: i64,
-    /// Tổng của mọi thư khớp tab và bộ lọc, không chỉ trang này.
-    pub tong_gia_tri: f64,
-    pub tong_ky_quy: f64,
-    pub con: i64,
-    pub het: i64,
-    pub xoa: i64,
+pub struct GuaranteePage {
+    pub rows: Vec<Guarantee>,
+    /// Actual page, which can be lower than requested when there is less data.
+    pub page: i64,
+    pub total: i64,
+    /// Totals of every guarantee matching the tab and filters, not just this page.
+    pub total_amount: f64,
+    pub total_deposit: f64,
+    pub active: i64,
+    pub expired: i64,
+    pub deleted: i64,
 }
 
-impl TruyVan {
-    fn bang(&self) -> &'static str {
-        if self.tab == "xoa" { "luu_tru" } else { "bao_lanh" }
+impl ListQuery {
+    fn table(&self) -> &'static str {
+        if self.tab == "deleted" { "luu_tru" } else { "bao_lanh" }
     }
 
-    /// Ngày nhắc sắp tới, hết thì lấy lần cuối; cùng quy tắc với `ngay_nhac`.
-    fn bt_ngay_nhac(&self, bay_gio: &str) -> String {
-        let nguon = if self.tab == "xoa" {
+    /// The next reminder, or the last one if all have passed; same rule as `next_reminder`.
+    fn next_reminder_expr(&self, now_text: &str) -> String {
+        let source = if self.tab == "deleted" {
             "(SELECT json_extract(value,'$.thoi_diem') AS thoi_diem FROM json_each(b.nhac)) WHERE 1"
         } else {
             "nhac WHERE bao_lanh_id=b.id"
         };
         format!(
-            "substr(COALESCE((SELECT MIN(thoi_diem) FROM {nguon} AND thoi_diem>'{bay_gio}'),
-             (SELECT MAX(thoi_diem) FROM {nguon})),1,10)"
+            "COALESCE((SELECT MIN(thoi_diem) FROM {source} AND thoi_diem>'{now_text}'),
+             (SELECT MAX(thoi_diem) FROM {source}))"
         )
     }
 
-    fn thu_tu(&self, bay_gio: &str) -> KetQua<String> {
-        let chu = |cot: &str| format!("NULLIF(bo_dau(b.{cot}),'')");
-        let bt = match self.sap.as_str() {
-            "" if self.tab == "xoa" => return Ok("ORDER BY b.xoa_luc DESC, b.id DESC".into()),
-            // Tab hết hạn: vừa hết hạn lên đầu.
-            "" if self.tab == "het" => return Ok("ORDER BY b.ngay_het_han DESC, b.id DESC".into()),
-            "" => return Ok(THU_TU.into()),
-            "so_hd" | "khach_hang" | "du_an" | "ngan_hang" | "so_thu" | "ghi_chu" => chu(&self.sap),
-            "loai" => format!("NULLIF(bo_dau({}),'')", danh_muc::bt_ten(danh_muc::LOAI_BAO_LANH)?),
-            "phat_hanh" => "b.ngay_phat_hanh".into(),
-            "gia_tri" => "b.gia_tri".into(),
-            "ty_le" => "b.ty_le_ky_quy".into(),
-            "ky_quy" => KY_QUY.into(),
-            "het_han" => "b.ngay_het_han".into(),
-            "gia_han" => "b.can_gia_han".into(),
-            "nhac" => self.bt_ngay_nhac(bay_gio),
-            "xoa_luc" if self.tab == "xoa" => "b.xoa_luc".into(),
+    fn order_by(&self, now_text: &str) -> AppResult<String> {
+        let text = |column: &str| format!("NULLIF(bo_dau(b.{column}),'')");
+        let expr = match self.sort.as_str() {
+            "" if self.tab == "deleted" => return Ok("ORDER BY b.xoa_luc DESC, b.id DESC".into()),
+            // Expired tab: most recently expired first.
+            "" if self.tab == "expired" => return Ok("ORDER BY b.ngay_het_han DESC, b.id DESC".into()),
+            "" => return Ok(DEFAULT_ORDER.into()),
+            "contract_no" => text("so_hd"),
+            "customer" => text("khach_hang"),
+            "project" => text("du_an"),
+            "bank" => text("ngan_hang"),
+            "guarantee_no" => text("so_thu"),
+            "note" => text("ghi_chu"),
+            "guarantee_type" => format!("NULLIF(bo_dau({}),'')", category::names_expr(category::GUARANTEE_TYPE)?),
+            "issue_date" => "b.ngay_phat_hanh".into(),
+            "amount" => "b.gia_tri".into(),
+            "deposit_rate" => "b.ty_le_ky_quy".into(),
+            "deposit" => DEPOSIT_EXPR.into(),
+            "expiry_date" => "b.ngay_het_han".into(),
+            "needs_renewal" => "b.can_gia_han".into(),
+            "next_reminder" => self.next_reminder_expr(now_text),
+            "deleted_at" if self.tab == "deleted" => "b.xoa_luc".into(),
             k => return Err(format!("Cột sắp xếp không hợp lệ: {k}")),
         };
-        let chieu = if self.giam { "DESC" } else { "ASC" };
-        // Ô trống luôn nằm cuối.
-        Ok(format!("ORDER BY {bt} {chieu} NULLS LAST, b.id DESC"))
+        let direction = if self.desc { "DESC" } else { "ASC" };
+        // Blanks always come last.
+        Ok(format!("ORDER BY {expr} {direction} NULLS LAST, b.id DESC"))
     }
 }
 
-const KY_QUY: &str = "round(b.gia_tri*b.ty_le_ky_quy/100)";
+const DEPOSIT_EXPR: &str = "round(b.gia_tri*b.ty_le_ky_quy/100)";
 
-/// Mệnh đề WHERE và tham số cho tab cùng bộ lọc từng cột.
-fn dieu_kien(q: &TruyVan, bay_gio: &str) -> KetQua<(String, Vec<Value>)> {
-    let nay: Value = bay_gio[..10].to_string().into();
-    let (dk, mut ts) = match q.tab.as_str() {
-        "con" => ("b.ngay_het_han>=?", vec![nay]),
-        "het" => ("b.ngay_het_han<?", vec![nay]),
-        "xoa" => ("1", vec![]),
+/// WHERE clause and arguments for the tab and the column filters.
+fn where_clause(q: &ListQuery, now_text: &str) -> AppResult<(String, Vec<Value>)> {
+    let today: Value = now_text[..10].to_string().into();
+    let (cond, mut args) = match q.tab.as_str() {
+        "active" => ("b.ngay_het_han>=?", vec![today]),
+        "expired" => ("b.ngay_het_han<?", vec![today]),
+        "deleted" => ("1", vec![]),
         k => return Err(format!("Tab không hợp lệ: {k}")),
     };
-    let mut dk = dk.to_string();
-    for (k, l) in &q.loc {
-        let chu = |cot: &str, dk: &mut String, ts: &mut Vec<Value>| {
-            let v = crate::excel::rut_gon(&l.chu);
+    let mut cond = cond.to_string();
+    for (k, l) in &q.filters {
+        let text = |column: &str, cond: &mut String, args: &mut Vec<Value>| {
+            let v = crate::excel::simplify(&l.text);
             if !v.is_empty() {
-                dk.push_str(&format!(" AND instr(bo_dau({cot}), ?)>0"));
-                ts.push(v.into());
+                cond.push_str(&format!(" AND instr(bo_dau({column}), ?)>0"));
+                args.push(v.into());
             }
         };
-        let khoang = |bt: &str, la_so: bool, dk: &mut String, ts: &mut Vec<Value>| -> KetQua<()> {
-            for (v, dau) in [(&l.tu, ">="), (&l.den, "<=")] {
+        let range = |expr: &str, numeric: bool, cond: &mut String, args: &mut Vec<Value>| -> AppResult<()> {
+            for (v, op) in [(&l.from, ">="), (&l.to, "<=")] {
                 if v.is_empty() {
                     continue;
                 }
-                dk.push_str(&format!(" AND {bt}{dau}?"));
-                ts.push(if la_so {
+                cond.push_str(&format!(" AND {expr}{op}?"));
+                args.push(if numeric {
                     v.parse::<f64>().map_err(|_| format!("Số lọc không hợp lệ: {v}"))?.into()
                 } else {
                     v.clone().into()
@@ -381,225 +395,225 @@ fn dieu_kien(q: &TruyVan, bay_gio: &str) -> KetQua<(String, Vec<Value>)> {
             Ok(())
         };
         match k.as_str() {
-            "so_hd" => chu("b.so_hd", &mut dk, &mut ts),
-            "khach_hang" => chu("b.khach_hang", &mut dk, &mut ts),
-            "du_an" => chu("b.du_an", &mut dk, &mut ts),
-            "loai" => {
-                if let Some(ids) = &l.chon {
-                    dk.push_str(&format!(" AND {}", danh_muc::dk_loc(danh_muc::LOAI_BAO_LANH, ids)?));
+            "contract_no" => text("b.so_hd", &mut cond, &mut args),
+            "customer" => text("b.khach_hang", &mut cond, &mut args),
+            "project" => text("b.du_an", &mut cond, &mut args),
+            "guarantee_type" => {
+                if let Some(ids) = &l.selected {
+                    cond.push_str(&format!(" AND {}", category::filter_condition(category::GUARANTEE_TYPE, ids)?));
                 }
             }
-            "ngan_hang" => chu("b.ngan_hang", &mut dk, &mut ts),
-            "so_thu" => chu("b.so_thu", &mut dk, &mut ts),
-            "ghi_chu" => chu("b.ghi_chu", &mut dk, &mut ts),
-            "gia_han" => match l.chu.as_str() {
-                "co" => dk.push_str(" AND b.can_gia_han=1"),
-                "khong" => dk.push_str(" AND b.can_gia_han=0"),
+            "bank" => text("b.ngan_hang", &mut cond, &mut args),
+            "guarantee_no" => text("b.so_thu", &mut cond, &mut args),
+            "note" => text("b.ghi_chu", &mut cond, &mut args),
+            "needs_renewal" => match l.text.as_str() {
+                "yes" => cond.push_str(" AND b.can_gia_han=1"),
+                "no" => cond.push_str(" AND b.can_gia_han=0"),
                 _ => {}
             },
-            "phat_hanh" => khoang("b.ngay_phat_hanh", false, &mut dk, &mut ts)?,
-            "het_han" => khoang("b.ngay_het_han", false, &mut dk, &mut ts)?,
-            "gia_tri" => khoang("b.gia_tri", true, &mut dk, &mut ts)?,
-            "ty_le" => khoang("b.ty_le_ky_quy", true, &mut dk, &mut ts)?,
-            "ky_quy" => khoang(KY_QUY, true, &mut dk, &mut ts)?,
-            "nhac" => khoang(&q.bt_ngay_nhac(bay_gio), false, &mut dk, &mut ts)?,
-            "xoa_luc" if q.tab == "xoa" => khoang("substr(b.xoa_luc,1,10)", false, &mut dk, &mut ts)?,
+            "issue_date" => range("b.ngay_phat_hanh", false, &mut cond, &mut args)?,
+            "expiry_date" => range("b.ngay_het_han", false, &mut cond, &mut args)?,
+            "amount" => range("b.gia_tri", true, &mut cond, &mut args)?,
+            "deposit_rate" => range("b.ty_le_ky_quy", true, &mut cond, &mut args)?,
+            "deposit" => range(DEPOSIT_EXPR, true, &mut cond, &mut args)?,
+            "next_reminder" => range(&format!("substr({},1,10)", q.next_reminder_expr(now_text)), false, &mut cond, &mut args)?,
+            "deleted_at" if q.tab == "deleted" => range("substr(b.xoa_luc,1,10)", false, &mut cond, &mut args)?,
             _ => return Err(format!("Cột lọc không hợp lệ: {k}")),
         }
     }
-    Ok((dk, ts))
+    Ok((cond, args))
 }
 
-/// Chạy `viec`, dừng giữa chừng với lỗi khi `cu` trả về true. Chỉ dùng cho việc đọc.
-pub fn dung_khi<T>(
+/// Runs `task`, aborting with an error once `is_stale` returns true. For reads only.
+pub fn run_cancellable<T>(
     c: &Connection,
-    cu: impl Fn() -> bool + Send + 'static,
-    viec: impl FnOnce() -> KetQua<T>,
-) -> KetQua<T> {
-    if cu() {
+    is_stale: impl Fn() -> bool + Send + 'static,
+    task: impl FnOnce() -> AppResult<T>,
+) -> AppResult<T> {
+    if is_stale() {
         return Err("Đã có lần đọc mới hơn".into());
     }
-    // Gỡ cả khi `viec` panic, nếu không các lệnh sau trên cùng kết nối cũng bị dừng.
-    struct Go<'a>(&'a Connection);
-    impl Drop for Go<'_> {
+    // Clear it even if `task` panics, or later statements on this connection would be aborted too.
+    struct ClearHandler<'a>(&'a Connection);
+    impl Drop for ClearHandler<'_> {
         fn drop(&mut self) {
             self.0.progress_handler(0, None::<fn() -> bool>);
         }
     }
-    let _go = Go(c);
-    c.progress_handler(10_000, Some(cu));
-    viec()
+    let _clear = ClearHandler(c);
+    c.progress_handler(10_000, Some(is_stale));
+    task()
 }
 
-/// Bảng nguồn cho điều kiện từ `dieu_kien`. Khi có lọc thì quét thẳng cả bảng: đi theo chỉ mục
-/// ngày hết hạn phải nhảy tới từng thư một, chậm hơn hơn 10 lần với sổ 1 triệu thư.
-fn nguon(q: &TruyVan, dk: &str) -> String {
-    // Điều kiện riêng của tab không có AND, chỉ bộ lọc mới thêm vào.
-    format!("{} b{}", q.bang(), if dk.contains(" AND ") { " NOT INDEXED" } else { "" })
+/// Source table for the condition from `where_clause`. With filters, scan the whole table: following
+/// the expiry index jumps to each row separately, over 10 times slower with 1 million guarantees.
+fn source(q: &ListQuery, cond: &str) -> String {
+    // The tab's own condition has no AND; only filters add one.
+    format!("{} b{}", q.table(), if cond.contains(" AND ") { " NOT INDEXED" } else { "" })
 }
 
-pub fn trang_danh_sach(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<TrangDanhSach> {
-    let nay = &bay_gio[..10];
-    let dem = |bang: &str, dk: &str, ts: Vec<Value>| -> KetQua<i64> {
-        c.query_row(&format!("SELECT COUNT(*) FROM {bang} WHERE {dk}"), params_from_iter(ts), |r| r.get(0))
-            .map_err(loi)
+pub fn list_page(c: &Connection, q: &ListQuery, now_text: &str) -> AppResult<GuaranteePage> {
+    let today = &now_text[..10];
+    let count_rows = |table: &str, cond: &str, args: Vec<Value>| -> AppResult<i64> {
+        c.query_row(&format!("SELECT COUNT(*) FROM {table} WHERE {cond}"), params_from_iter(args), |r| r.get(0))
+            .map_err(err_str)
     };
-    let con = dem("bao_lanh b", "b.ngay_het_han>=?", vec![nay.to_string().into()])?;
-    let het = dem("bao_lanh b", "b.ngay_het_han<?", vec![nay.to_string().into()])?;
-    let xoa = dem("luu_tru", "1", vec![])?;
-    let (dk, mut ts) = dieu_kien(q, bay_gio)?;
-    let nguon = nguon(q, &dk);
-    // Phải đọc từng thư để cộng nên luôn quét thẳng bảng. Dùng TOTAL vì SUM báo lỗi khi tràn số nguyên.
-    let (tong, tong_gia_tri, tong_ky_quy): (i64, f64, f64) = c
+    let active = count_rows("bao_lanh b", "b.ngay_het_han>=?", vec![today.to_string().into()])?;
+    let expired = count_rows("bao_lanh b", "b.ngay_het_han<?", vec![today.to_string().into()])?;
+    let deleted = count_rows("luu_tru", "1", vec![])?;
+    let (cond, mut args) = where_clause(q, now_text)?;
+    let source = source(q, &cond);
+    // Every row must be read for the totals, so always scan the table. TOTAL, because SUM fails on integer overflow.
+    let (total, total_amount, total_deposit): (i64, f64, f64) = c
         .query_row(
-            &format!("SELECT COUNT(*), TOTAL(b.gia_tri), TOTAL({KY_QUY}) FROM {} b NOT INDEXED WHERE {dk}", q.bang()),
-            params_from_iter(ts.clone()),
+            &format!("SELECT COUNT(*), TOTAL(b.gia_tri), TOTAL({DEPOSIT_EXPR}) FROM {} b NOT INDEXED WHERE {cond}", q.table()),
+            params_from_iter(args.clone()),
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .map_err(loi)?;
-    let so_dong = q.so_dong.clamp(1, 1000);
-    let trang = q.trang.clamp(1, ((tong + so_dong - 1) / so_dong).max(1));
-    ts.push(so_dong.into());
-    ts.push(((trang - 1) * so_dong).into());
-    let da_xoa = q.tab == "xoa";
-    let them = if da_xoa { COT_DA_XOA } else { "" };
-    let thu_tu = q.thu_tu(bay_gio)?;
-    // Tìm id của trang trước rồi mới đọc đủ cột, để không phải ghép danh mục cho mọi thư khớp lọc.
-    let dong = c
+        .map_err(err_str)?;
+    let page_size = q.page_size.clamp(1, 1000);
+    let page = q.page.clamp(1, ((total + page_size - 1) / page_size).max(1));
+    args.push(page_size.into());
+    args.push(((page - 1) * page_size).into());
+    let is_deleted = q.tab == "deleted";
+    let extra = if is_deleted { DELETED_COLUMNS } else { "" };
+    let order_by = q.order_by(now_text)?;
+    // Find the ids of the page first, then read all columns, to avoid joining categories for every match.
+    let rows = c
         .prepare(&format!(
-            "SELECT {COT}{them} FROM {} b NOT INDEXED
-             WHERE b.id IN (SELECT b.id FROM {nguon} WHERE {dk} {thu_tu} LIMIT ? OFFSET ?) {thu_tu}",
-            q.bang()
+            "SELECT {COLUMNS}{extra} FROM {} b NOT INDEXED
+             WHERE b.id IN (SELECT b.id FROM {source} WHERE {cond} {order_by} LIMIT ? OFFSET ?) {order_by}",
+            q.table()
         ))
-        .map_err(loi)?
-        .query_map(params_from_iter(ts), |r| if da_xoa { doc_dong_da_xoa(r, bay_gio) } else { doc_dong(r) })
-        .map_err(loi)?
+        .map_err(err_str)?
+        .query_map(params_from_iter(args), |r| if is_deleted { read_deleted_row(r, now_text) } else { read_row(r) })
+        .map_err(err_str)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(loi)?;
-    let dong = if da_xoa { dong } else { kem_nhac(c, dong)? };
-    Ok(TrangDanhSach { dong, trang, tong, tong_gia_tri, tong_ky_quy, con, het, xoa })
+        .map_err(err_str)?;
+    let rows = if is_deleted { rows } else { attach_reminders(c, rows)? };
+    Ok(GuaranteePage { rows, page, total, total_amount, total_deposit, active, expired, deleted })
 }
 
-/// Id của mọi bản ghi khớp tab và bộ lọc, cho nút "Chọn tất cả".
-pub fn loc_ids(c: &Connection, q: &TruyVan, bay_gio: &str) -> KetQua<Vec<i64>> {
-    let (dk, ts) = dieu_kien(q, bay_gio)?;
-    c.prepare(&format!("SELECT b.id FROM {} WHERE {dk}", nguon(q, &dk)))
-        .map_err(loi)?
-        .query_map(params_from_iter(ts), |r| r.get(0))
-        .map_err(loi)?
+/// Ids of all guarantees matching the tab and filters, for the "select all" button.
+pub fn matching_ids(c: &Connection, q: &ListQuery, now_text: &str) -> AppResult<Vec<i64>> {
+    let (cond, args) = where_clause(q, now_text)?;
+    c.prepare(&format!("SELECT b.id FROM {} WHERE {cond}", source(q, &cond)))
+        .map_err(err_str)?
+        .query_map(params_from_iter(args), |r| r.get(0))
+        .map_err(err_str)?
         .collect::<Result<_, _>>()
-        .map_err(loi)
+        .map_err(err_str)
 }
 
-/// Các giá trị đã dùng nhiều nhất của mỗi cột, để gợi ý khi nhập.
-pub fn goi_y(c: &Connection) -> KetQua<BTreeMap<&'static str, Vec<String>>> {
-    ["khach_hang", "du_an", "ngan_hang"]
+/// Most used values of each column, as input suggestions.
+pub fn suggestions(c: &Connection) -> AppResult<BTreeMap<&'static str, Vec<String>>> {
+    [("customer", "khach_hang"), ("project", "du_an"), ("bank", "ngan_hang")]
         .into_iter()
-        .map(|k| {
-            let ds = c
+        .map(|(key, column)| {
+            let list = c
                 .prepare(&format!(
-                    "SELECT {k} FROM bao_lanh WHERE {k}<>'' GROUP BY {k} ORDER BY COUNT(*) DESC LIMIT 200"
+                    "SELECT {column} FROM bao_lanh WHERE {column}<>'' GROUP BY {column} ORDER BY COUNT(*) DESC LIMIT 200"
                 ))
-                .map_err(loi)?
+                .map_err(err_str)?
                 .query_map([], |r| r.get(0))
-                .map_err(loi)?
+                .map_err(err_str)?
                 .collect::<Result<_, _>>()
-                .map_err(loi)?;
-            Ok((k, ds))
+                .map_err(err_str)?;
+            Ok((key, list))
         })
         .collect()
 }
 
-/// Ngày của lần nhắc sắp tới; nếu đã qua hết thì lấy lần cuối. `ds` xếp tăng dần.
-fn ngay_nhac(ds: &[Nhac], bay_gio: &str) -> Option<String> {
-    ds.iter()
-        .find(|n| n.thoi_diem.as_str() > bay_gio)
-        .or(ds.last())
-        .map(|n| n.thoi_diem[..10].to_string())
+/// Time of the next reminder, or of the last one if all have passed. `list` is in ascending order.
+fn next_reminder(list: &[Reminder], now_text: &str) -> Option<String> {
+    list.iter()
+        .find(|n| n.remind_at.as_str() > now_text)
+        .or(list.last())
+        .map(|n| n.remind_at.clone())
 }
 
-pub fn doc_ngay(s: &str) -> KetQua<NaiveDate> {
+pub fn parse_date(s: &str) -> AppResult<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|_| format!("Ngày không hợp lệ: {s}"))
 }
 
-/// 3 lần nhắc mặc định lúc 9h: trước 12, 11 và 10 ngày. Khớp với `lichMacDinh` trong api.ts.
-pub fn lich_mac_dinh(ngay_het_han: &str) -> KetQua<Vec<Nhac>> {
-    lich_truoc(ngay_het_han, &[12, 11, 10])
+/// The 3 default reminders at 9:00, 12, 11 and 10 days before. Keep in sync with `defaultReminders` in api.ts.
+pub fn default_reminders(expiry_date: &str) -> AppResult<Vec<Reminder>> {
+    reminders_before(expiry_date, &[12, 11, 10])
 }
 
-fn lich_truoc(ngay_het_han: &str, so_ngay: &[i64]) -> KetQua<Vec<Nhac>> {
-    let d = doc_ngay(ngay_het_han)?;
-    Ok(so_ngay
+fn reminders_before(expiry_date: &str, days_before: &[i64]) -> AppResult<Vec<Reminder>> {
+    let d = parse_date(expiry_date)?;
+    Ok(days_before
         .iter()
-        .map(|n| Nhac {
-            thoi_diem: format!("{}T09:00", d - Duration::days(*n)),
+        .map(|n| Reminder {
+            remind_at: format!("{}T09:00", d - Duration::days(*n)),
             ..Default::default()
         })
         .collect())
 }
 
-/// Khớp với GHI_CHU_TOI_DA trong FormBaoLanh.tsx.
-const GHI_CHU_TOI_DA: usize = 1000;
+/// Keep in sync with MAX_NOTE_CHARS in GuaranteeForm.tsx.
+const MAX_NOTE_CHARS: usize = 1000;
 
-pub fn kiem_tra_ghi_chu(s: &str) -> KetQua<()> {
+pub fn validate_note(s: &str) -> AppResult<()> {
     match s.trim().chars().count() {
-        n if n > GHI_CHU_TOI_DA => Err(format!("Ghi chú dài {n} ký tự, tối đa {GHI_CHU_TOI_DA}")),
+        n if n > MAX_NOTE_CHARS => Err(format!("Ghi chú dài {n} ký tự, tối đa {MAX_NOTE_CHARS}")),
         _ => Ok(()),
     }
 }
 
-fn kiem_tra(b: &BaoLanh) -> KetQua<()> {
-    kiem_tra_ghi_chu(&b.ghi_chu)?;
-    doc_ngay(&b.ngay_het_han).map_err(|_| "Chưa nhập ngày hết hạn hợp lệ".to_string())?;
-    if let Some(d) = &b.ngay_phat_hanh {
-        doc_ngay(d)?;
+fn validate(b: &Guarantee) -> AppResult<()> {
+    validate_note(&b.note)?;
+    parse_date(&b.expiry_date).map_err(|_| "Chưa nhập ngày hết hạn hợp lệ".to_string())?;
+    if let Some(d) = &b.issue_date {
+        parse_date(d)?;
     }
-    if b.gia_tri < 0 {
+    if b.amount < 0 {
         return Err("Giá trị không được âm".into());
     }
-    if !(0.0..=100.0).contains(&b.ty_le_ky_quy) {
+    if !(0.0..=100.0).contains(&b.deposit_rate) {
         return Err("Tỷ lệ ký quỹ phải từ 0 đến 100%".into());
     }
     for e in &b.emails {
-        crate::mail::kiem_tra_email(e)?;
+        crate::mail::validate_email(e)?;
     }
     Ok(())
 }
 
-/// Thêm mới (id = 0) hoặc cập nhật, kèm đồng bộ lịch nhắc.
-pub fn luu(c: &mut Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
-    let tx = c.transaction().map_err(loi)?;
-    let id = luu_trong(&tx, b, bay_gio)?;
-    tx.commit().map_err(loi)?;
+/// Inserts (id = 0) or updates a guarantee and syncs its reminders.
+pub fn save(c: &mut Connection, b: &Guarantee, now_text: &str) -> AppResult<i64> {
+    let tx = c.transaction().map_err(err_str)?;
+    let id = save_in(&tx, b, now_text)?;
+    tx.commit().map_err(err_str)?;
     Ok(id)
 }
 
-/// Nhập từ Excel; giá trị danh mục chưa có thì được thêm luôn.
-pub fn luu_nhieu(c: &mut Connection, ds: &[BaoLanh], bay_gio: &str) -> KetQua<usize> {
-    let tx = c.transaction().map_err(loi)?;
-    danh_muc::them_tu_excel(&tx, ds)?;
-    for b in ds {
-        luu_trong(&tx, b, bay_gio)?;
+/// Import from Excel; missing category values are added.
+pub fn save_many(c: &mut Connection, list: &[Guarantee], now_text: &str) -> AppResult<usize> {
+    let tx = c.transaction().map_err(err_str)?;
+    category::add_from_excel(&tx, list)?;
+    for b in list {
+        save_in(&tx, b, now_text)?;
     }
-    tx.commit().map_err(loi)?;
-    Ok(ds.len())
+    tx.commit().map_err(err_str)?;
+    Ok(list.len())
 }
 
-fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
-    kiem_tra(b)?;
-    let emails = serde_json::to_string(&b.emails).map_err(loi)?;
+fn save_in(c: &Connection, b: &Guarantee, now_text: &str) -> AppResult<i64> {
+    validate(b)?;
+    let emails = serde_json::to_string(&b.emails).map_err(err_str)?;
     let p = params![
-        b.so_hd.trim(),
-        b.khach_hang.trim(),
-        b.du_an.trim(),
-        b.ngan_hang.trim(),
-        b.so_thu.trim(),
-        b.ngay_phat_hanh,
-        b.gia_tri,
-        b.ty_le_ky_quy,
-        b.ngay_het_han,
-        b.can_gia_han,
-        b.ghi_chu.trim(),
+        b.contract_no.trim(),
+        b.customer.trim(),
+        b.project.trim(),
+        b.bank.trim(),
+        b.guarantee_no.trim(),
+        b.issue_date,
+        b.amount,
+        b.deposit_rate,
+        b.expiry_date,
+        b.needs_renewal,
+        b.note.trim(),
         emails,
         b.id
     ];
@@ -611,7 +625,7 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
              SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 WHERE ?13 = 0",
             p,
         )
-        .map_err(loi)?;
+        .map_err(err_str)?;
         c.last_insert_rowid()
     } else {
         let n = c
@@ -622,85 +636,85 @@ fn luu_trong(c: &Connection, b: &BaoLanh, bay_gio: &str) -> KetQua<i64> {
                     emails=?12 WHERE id=?13",
                 p,
             )
-            .map_err(loi)?;
+            .map_err(err_str)?;
         if n == 0 {
             return Err("Bản ghi không còn tồn tại".into());
         }
         b.id
     };
 
-    danh_muc::luu(c, id, b)?;
+    category::save(c, id, b)?;
 
-    // Lịch mong muốn, mỗi thời điểm chỉ một lần nhắc.
-    let mut muon: BTreeSet<String> = BTreeSet::new();
-    for n in &b.nhac {
-        NaiveDateTime::parse_from_str(&n.thoi_diem, DINH_DANG_GIO)
-            .map_err(|_| format!("Thời gian nhắc không hợp lệ: {}", n.thoi_diem))?;
-        muon.insert(n.thoi_diem.clone());
+    // Wanted schedule, at most one reminder per point in time.
+    let mut wanted: BTreeSet<String> = BTreeSet::new();
+    for n in &b.reminders {
+        NaiveDateTime::parse_from_str(&n.remind_at, DATETIME_FORMAT)
+            .map_err(|_| format!("Thời gian nhắc không hợp lệ: {}", n.remind_at))?;
+        wanted.insert(n.remind_at.clone());
     }
 
-    let cu: Vec<String> = c
+    let existing: Vec<String> = c
         .prepare("SELECT thoi_diem FROM nhac WHERE bao_lanh_id=?1")
-        .map_err(loi)?
+        .map_err(err_str)?
         .query_map([id], |r| r.get(0))
-        .map_err(loi)?
+        .map_err(err_str)?
         .collect::<Result<_, _>>()
-        .map_err(loi)?;
-    for t in cu.iter().filter(|t| !muon.contains(*t)) {
+        .map_err(err_str)?;
+    for t in existing.iter().filter(|t| !wanted.contains(*t)) {
         c.execute(
             "DELETE FROM nhac WHERE bao_lanh_id=?1 AND thoi_diem=?2",
             params![id, t],
         )
-        .map_err(loi)?;
+        .map_err(err_str)?;
     }
-    for t in &muon {
-        // Mốc đã qua ngay từ lúc tạo thì bỏ qua. Mốc cũ giữ nguyên trạng thái để không nhắc trùng.
-        let tt = if t.as_str() <= bay_gio { "bo_qua" } else { "cho" };
+    for t in &wanted {
+        // Times already past when created are skipped. Existing ones keep their status to avoid repeats.
+        let status = if t.as_str() <= now_text { "bo_qua" } else { "cho" };
         c.execute(
             "INSERT INTO nhac (bao_lanh_id, thoi_diem, nguon, mail_tt, dialog_tt)
              VALUES (?1,?2,'lich',?3,?3)
              ON CONFLICT (bao_lanh_id, thoi_diem) DO NOTHING",
-            params![id, t, tt],
+            params![id, t, status],
         )
-        .map_err(loi)?;
+        .map_err(err_str)?;
     }
     Ok(id)
 }
 
-const COT_CHUNG: &str = "id, so_hd, khach_hang, du_an, ngan_hang, so_thu,
+const SHARED_COLUMNS: &str = "id, so_hd, khach_hang, du_an, ngan_hang, so_thu,
     ngay_phat_hanh, gia_tri, ty_le_ky_quy, ngay_het_han, can_gia_han, ghi_chu, emails";
 
-/// Bản ghi đã xóa được giữ chừng này ngày rồi mới xóa hẳn.
-pub const NGAY_GIU: i64 = 30;
+/// Deleted guarantees are kept this many days before being removed for good.
+pub const RETENTION_DAYS: i64 = 30;
 
-/// Chạy các câu lệnh cho từng id trong một giao dịch: xong tất cả hoặc không đổi gì.
-/// Trả về số bản ghi mà câu lệnh cuối tác động.
-fn tung_id(c: &mut Connection, ids: &[i64], lenh: &[String]) -> KetQua<usize> {
-    let tx = c.transaction().map_err(loi)?;
+/// Runs the statements for each id in one transaction: all or nothing.
+/// Returns the number of rows affected by the last statement.
+fn for_each_id(c: &mut Connection, ids: &[i64], statements: &[String]) -> AppResult<usize> {
+    let tx = c.transaction().map_err(err_str)?;
     let mut n = 0;
     {
-        let mut st = lenh.iter().map(|l| tx.prepare(l)).collect::<Result<Vec<_>, _>>().map_err(loi)?;
+        let mut st = statements.iter().map(|l| tx.prepare(l)).collect::<Result<Vec<_>, _>>().map_err(err_str)?;
         for id in ids {
             let mut k = 0;
             for s in &mut st {
-                k = s.execute([id]).map_err(loi)?;
+                k = s.execute([id]).map_err(err_str)?;
             }
             n += k;
         }
     }
-    tx.commit().map_err(loi)?;
+    tx.commit().map_err(err_str)?;
     Ok(n)
 }
 
-/// Chuyển bản ghi cùng lịch nhắc sang bảng lưu trữ; từ đó không nhắc nữa.
-pub fn xoa(c: &mut Connection, ids: &[i64], bay_gio: &str) -> KetQua<usize> {
-    tung_id(
+/// Moves guarantees and their reminders to the archive table; they no longer trigger reminders.
+pub fn archive(c: &mut Connection, ids: &[i64], now_text: &str) -> AppResult<usize> {
+    for_each_id(
         c,
         ids,
         &[
             format!(
-                "INSERT INTO luu_tru ({COT_CHUNG}, xoa_luc, nhac)
-                 SELECT {COT_CHUNG}, '{bay_gio}', (SELECT json_group_array(json_object(
+                "INSERT INTO luu_tru ({SHARED_COLUMNS}, xoa_luc, nhac)
+                 SELECT {SHARED_COLUMNS}, '{now_text}', (SELECT json_group_array(json_object(
                     'thoi_diem', thoi_diem, 'mail_tt', mail_tt, 'mail_loi', mail_loi, 'dialog_tt', dialog_tt))
                     FROM (SELECT * FROM nhac WHERE bao_lanh_id=bao_lanh.id ORDER BY thoi_diem))
                  FROM bao_lanh WHERE id=?1"
@@ -710,572 +724,629 @@ pub fn xoa(c: &mut Connection, ids: &[i64], bay_gio: &str) -> KetQua<usize> {
     )
 }
 
-/// Đưa về bảng chính. Mốc nhắc trôi qua trong lúc đã xóa thì bỏ qua, không nhắc dồn.
-pub fn khoi_phuc(c: &mut Connection, ids: &[i64], bay_gio: &str) -> KetQua<usize> {
-    let tt = |cot: &str, xong: &str| {
+/// Moves them back to the main table. Reminders that passed while deleted are skipped, not caught up.
+pub fn restore(c: &mut Connection, ids: &[i64], now_text: &str) -> AppResult<usize> {
+    let status = |column: &str, finished: &str| {
         format!(
-            "CASE WHEN json_extract(value,'$.{cot}') IN ({xong}) THEN json_extract(value,'$.{cot}')
-             WHEN json_extract(value,'$.thoi_diem')<='{bay_gio}' THEN 'bo_qua' ELSE 'cho' END"
+            "CASE WHEN json_extract(value,'$.{column}') IN ({finished}) THEN json_extract(value,'$.{column}')
+             WHEN json_extract(value,'$.thoi_diem')<='{now_text}' THEN 'bo_qua' ELSE 'cho' END"
         )
     };
-    tung_id(
+    for_each_id(
         c,
         ids,
         &[
-            format!("INSERT INTO bao_lanh ({COT_CHUNG}) SELECT {COT_CHUNG} FROM luu_tru WHERE id=?1"),
+            format!("INSERT INTO bao_lanh ({SHARED_COLUMNS}) SELECT {SHARED_COLUMNS} FROM luu_tru WHERE id=?1"),
             format!(
                 "INSERT INTO nhac (bao_lanh_id, thoi_diem, nguon, mail_tt, dialog_tt)
                  SELECT l.id, json_extract(value,'$.thoi_diem'), 'lich', {}, {}
                  FROM luu_tru l, json_each(l.nhac) WHERE l.id=?1",
-                tt("mail_tt", "'da_gui','that_bai','gop','bo_qua'"),
-                tt("dialog_tt", "'da_xem','gop','bo_qua'")
+                status("mail_tt", "'da_gui','that_bai','gop','bo_qua'"),
+                status("dialog_tt", "'da_xem','gop','bo_qua'")
             ),
             "DELETE FROM luu_tru WHERE id=?1".into(),
         ],
     )
 }
 
-pub fn xoa_vinh_vien(c: &mut Connection, ids: &[i64]) -> KetQua<usize> {
-    tung_id(c, ids, &["DELETE FROM luu_tru WHERE id=?1".into()])
+pub fn purge(c: &mut Connection, ids: &[i64]) -> AppResult<usize> {
+    for_each_id(c, ids, &["DELETE FROM luu_tru WHERE id=?1".into()])
 }
 
-/// Xóa hẳn các bản ghi đã nằm trong lưu trữ đủ số ngày giữ.
-pub fn don_luu_tru(c: &Connection, bay_gio: &str) -> KetQua<usize> {
-    let moc = NaiveDateTime::parse_from_str(bay_gio, DINH_DANG_GIO).map_err(loi)? - Duration::days(NGAY_GIU);
-    c.execute("DELETE FROM luu_tru WHERE xoa_luc<=?1", [moc.format(DINH_DANG_GIO).to_string()])
-        .map_err(loi)
+/// Permanently removes guarantees that have been archived long enough.
+pub fn clean_archive(c: &Connection, now_text: &str) -> AppResult<usize> {
+    let cutoff = NaiveDateTime::parse_from_str(now_text, DATETIME_FORMAT).map_err(err_str)? - Duration::days(RETENTION_DAYS);
+    c.execute("DELETE FROM luu_tru WHERE xoa_luc<=?1", [cutoff.format(DATETIME_FORMAT).to_string()])
+        .map_err(err_str)
 }
 
-// ---------- Lịch nhắc ----------
+// ---------- Reminders ----------
 
-/// Nếu một bản ghi có nhiều lần nhắc cùng đến hạn (ví dụ máy tắt mấy ngày) thì chỉ giữ
-/// lần mới nhất. `kenh` là "mail" hoặc "dialog".
-fn gop(c: &Connection, kenh: &str, dang_mo: &str, bay_gio: &str) -> KetQua<()> {
+/// If several reminders of a guarantee are due at once (say the machine was off for days), keep only
+/// the latest. `channel` is "mail" or "dialog".
+fn merge_missed(c: &Connection, channel: &str, open_states: &str, now_text: &str) -> AppResult<()> {
     c.execute(
         &format!(
-            "UPDATE nhac SET {kenh}_tt='gop'
-             WHERE {kenh}_tt IN ({dang_mo}) AND thoi_diem<=?1 AND EXISTS (
+            "UPDATE nhac SET {channel}_tt='gop'
+             WHERE {channel}_tt IN ({open_states}) AND thoi_diem<=?1 AND EXISTS (
                 SELECT 1 FROM nhac m WHERE m.bao_lanh_id=nhac.bao_lanh_id
-                  AND m.thoi_diem<=?1 AND m.thoi_diem>nhac.thoi_diem AND m.{kenh}_tt<>'bo_qua')"
+                  AND m.thoi_diem<=?1 AND m.thoi_diem>nhac.thoi_diem AND m.{channel}_tt<>'bo_qua')"
         ),
-        [bay_gio],
+        [now_text],
     )
     .map(|_| ())
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-fn lay_nhac(c: &Connection, dieu_kien: &str, bay_gio: &str) -> KetQua<Vec<NhacDenHan>> {
-    let hom_nay = doc_ngay(&bay_gio[..10])?;
+fn due_reminders(c: &Connection, where_clause: &str, now_text: &str) -> AppResult<Vec<DueReminder>> {
+    let today_date = parse_date(&now_text[..10])?;
     let mut st = c
         .prepare(&format!(
-            "SELECT {COT}, n.id, n.mail_lan_thu FROM nhac n JOIN bao_lanh b ON b.id=n.bao_lanh_id
-             WHERE {dieu_kien} AND n.thoi_diem<=?1 ORDER BY b.ngay_het_han, n.id"
+            "SELECT {COLUMNS}, n.id, n.mail_lan_thu FROM nhac n JOIN bao_lanh b ON b.id=n.bao_lanh_id
+             WHERE {where_clause} AND n.thoi_diem<=?1 ORDER BY b.ngay_het_han, n.id"
         ))
-        .map_err(loi)?;
-    let ds = st
-        .query_map([bay_gio], |r| {
-            Ok((doc_dong(r)?, r.get(SO_COT)?, r.get(SO_COT + 1)?))
+        .map_err(err_str)?;
+    let list = st
+        .query_map([now_text], |r| {
+            Ok((read_row(r)?, r.get(COLUMN_COUNT)?, r.get(COLUMN_COUNT + 1)?))
         })
-        .map_err(loi)?
+        .map_err(err_str)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(loi)?;
-    ds.into_iter()
-        .map(|(b, id, so_lan_thu)| {
-            Ok(NhacDenHan {
+        .map_err(err_str)?;
+    list.into_iter()
+        .map(|(b, id, attempts)| {
+            Ok(DueReminder {
                 id,
-                so_lan_thu,
-                con_ngay: (doc_ngay(&b.ngay_het_han)? - hom_nay).num_days(),
-                bao_lanh: b,
+                attempts,
+                days_left: (parse_date(&b.expiry_date)? - today_date).num_days(),
+                guarantee: b,
             })
         })
         .collect()
 }
 
-/// Các lần nhắc vừa đến giờ hiện dialog; đồng thời chuyển sang "dang_hien".
-pub fn dialog_moi(c: &Connection, bay_gio: &str) -> KetQua<Vec<NhacDenHan>> {
-    gop(c, "dialog", "'cho','dang_hien','nhac_lai'", bay_gio)?;
-    let ds = lay_nhac(
+/// Reminders now due for the reminder window; also marks them as "dang_hien" (showing).
+pub fn new_dialogs(c: &Connection, now_text: &str) -> AppResult<Vec<DueReminder>> {
+    merge_missed(c, "dialog", "'cho','dang_hien','nhac_lai'", now_text)?;
+    let list = due_reminders(
         c,
         "(n.dialog_tt='cho' OR (n.dialog_tt='nhac_lai' AND n.dialog_lai_luc<=?1))",
-        bay_gio,
+        now_text,
     )?;
-    for n in &ds {
+    for n in &list {
         c.execute("UPDATE nhac SET dialog_tt='dang_hien' WHERE id=?1", [n.id])
-            .map_err(loi)?;
+            .map_err(err_str)?;
     }
-    Ok(ds)
+    Ok(list)
 }
 
-pub fn dialog_dang_hien(c: &Connection, bay_gio: &str) -> KetQua<Vec<NhacDenHan>> {
-    lay_nhac(c, "n.dialog_tt='dang_hien'", bay_gio)
+pub fn visible_dialogs(c: &Connection, now_text: &str) -> AppResult<Vec<DueReminder>> {
+    due_reminders(c, "n.dialog_tt='dang_hien'", now_text)
 }
 
-pub fn da_xem(c: &Connection, ids: &[i64]) -> KetQua<()> {
+pub fn mark_seen(c: &Connection, ids: &[i64]) -> AppResult<()> {
     for id in ids {
         c.execute(
             "UPDATE nhac SET dialog_tt='da_xem' WHERE id=?1 AND dialog_tt='dang_hien'",
             [id],
         )
-        .map_err(loi)?;
+        .map_err(err_str)?;
     }
     Ok(())
 }
 
-/// Mở chi tiết từ toast cũng tính là đã xem lần nhắc đang hiện của bản ghi đó.
-pub fn da_xem_ban_ghi(c: &Connection, bao_lanh_id: i64) -> KetQua<()> {
+/// Opening the details from a toast also counts as having seen the visible reminder.
+pub fn mark_guarantee_seen(c: &Connection, guarantee_id: i64) -> AppResult<()> {
     c.execute(
         "UPDATE nhac SET dialog_tt='da_xem' WHERE bao_lanh_id=?1 AND dialog_tt IN ('dang_hien','nhac_lai')",
-        [bao_lanh_id],
+        [guarantee_id],
     )
     .map(|_| ())
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-pub fn nhac_lai(c: &Connection, ids: &[i64], luc: &str) -> KetQua<()> {
-    NaiveDateTime::parse_from_str(luc, DINH_DANG_GIO).map_err(loi)?;
+pub fn snooze(c: &Connection, ids: &[i64], until: &str) -> AppResult<()> {
+    NaiveDateTime::parse_from_str(until, DATETIME_FORMAT).map_err(err_str)?;
     for id in ids {
         c.execute(
             "UPDATE nhac SET dialog_tt='nhac_lai', dialog_lai_luc=?2
              WHERE id=?1 AND dialog_tt='dang_hien'",
-            params![id, luc],
+            params![id, until],
         )
-        .map_err(loi)?;
+        .map_err(err_str)?;
     }
     Ok(())
 }
 
-/// Số lần thử gửi một email, tương đương khoảng 7 ngày ứng dụng chạy liên tục.
-/// Đếm theo lần thử chứ không theo ngày, để thời gian tắt máy không làm mất email.
-const MAIL_THU_TOI_DA: i64 = 4 + 7 * 24;
+/// Attempts to send one email, about 7 days of the app running continuously.
+/// Counts attempts rather than days, so time with the machine off does not lose emails.
+const MAX_MAIL_ATTEMPTS: i64 = 4 + 7 * 24;
 
-pub fn mail_den_han(c: &Connection, bay_gio: &str) -> KetQua<Vec<NhacDenHan>> {
-    gop(c, "mail", "'cho','loi'", bay_gio)?;
+pub fn due_mails(c: &Connection, now_text: &str) -> AppResult<Vec<DueReminder>> {
+    merge_missed(c, "mail", "'cho','loi'", now_text)?;
     c.execute(
         "UPDATE nhac SET mail_tt='that_bai' WHERE mail_tt='loi' AND mail_lan_thu>=?1",
-        [MAIL_THU_TOI_DA],
+        [MAX_MAIL_ATTEMPTS],
     )
-    .map_err(loi)?;
-    lay_nhac(
+    .map_err(err_str)?;
+    due_reminders(
         c,
         "n.mail_tt IN ('cho','loi') AND (n.mail_lai_luc IS NULL OR n.mail_lai_luc<=?1)",
-        bay_gio,
+        now_text,
     )
 }
 
-pub fn mail_xong(c: &Connection, id: i64) -> KetQua<()> {
+pub fn mail_sent(c: &Connection, id: i64) -> AppResult<()> {
     c.execute(
         "UPDATE nhac SET mail_tt='da_gui', mail_loi=NULL, mail_lai_luc=NULL WHERE id=?1",
         [id],
     )
     .map(|_| ())
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-/// Ghi nhận lỗi gửi mail và hẹn thử lại, giãn dần 1, 5, 15, 30 rồi 60 phút.
-pub fn mail_hong(c: &Connection, n: &NhacDenHan, ly_do: &str, bay_gio: &str) -> KetQua<()> {
-    let phut = [1, 5, 15, 30]
-        .get(n.so_lan_thu as usize)
+/// Records a mail error and schedules a retry after 1, 5, 15, 30, then 60 minutes.
+pub fn mail_failed(c: &Connection, n: &DueReminder, reason: &str, now_text: &str) -> AppResult<()> {
+    let delay = [1, 5, 15, 30]
+        .get(n.attempts as usize)
         .copied()
         .unwrap_or(60);
-    let lai = NaiveDateTime::parse_from_str(bay_gio, DINH_DANG_GIO).map_err(loi)?
-        + Duration::minutes(phut);
+    let retry_at = NaiveDateTime::parse_from_str(now_text, DATETIME_FORMAT).map_err(err_str)?
+        + Duration::minutes(delay);
     c.execute(
         "UPDATE nhac SET mail_tt='loi', mail_lan_thu=mail_lan_thu+1, mail_loi=?2, mail_lai_luc=?3
          WHERE id=?1",
-        params![n.id, ly_do, lai.format(DINH_DANG_GIO).to_string()],
+        params![n.id, reason, retry_at.format(DATETIME_FORMAT).to_string()],
     )
     .map(|_| ())
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-/// Bỏ thời gian chờ để vòng quét kế tiếp gửi lại ngay.
-pub fn mail_thu_lai_ngay(c: &Connection) -> KetQua<()> {
+/// Clears the wait so the next scan resends immediately.
+pub fn retry_mails_now(c: &Connection) -> AppResult<()> {
     c.execute(
         "UPDATE nhac SET mail_lan_thu=0, mail_lai_luc=NULL WHERE mail_tt='loi'",
         [],
     )
     .map(|_| ())
-    .map_err(loi)
+    .map_err(err_str)
 }
 
 #[derive(Serialize)]
-pub struct MailLoi {
-    pub so_luong: i64,
-    pub ly_do: Option<String>,
+pub struct MailErrors {
+    pub count: i64,
+    pub reason: Option<String>,
 }
 
-pub fn mail_loi(c: &Connection) -> KetQua<MailLoi> {
+pub fn mail_errors(c: &Connection) -> AppResult<MailErrors> {
     c.query_row(
         "SELECT COUNT(*), MAX(mail_loi) FROM nhac WHERE mail_tt='loi'",
         [],
         |r| {
-            Ok(MailLoi {
-                so_luong: r.get(0)?,
-                ly_do: r.get(1)?,
+            Ok(MailErrors {
+                count: r.get(0)?,
+                reason: r.get(1)?,
             })
         },
     )
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-// ---------- Cài đặt ----------
+// ---------- Settings ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CauHinh {
+pub struct Settings {
     pub smtp_host: String,
     pub smtp_port: u16,
-    pub email_gui: String,
-    pub ten_gui: String,
-    pub email_nhan: Vec<String>,
-    /// "dmy", "mdy" hoặc "ymd".
-    pub dinh_dang_ngay: String,
-    pub tu_khoi_dong: bool,
-    /// Task Scheduler mở lại ứng dụng nếu nó đang tắt. Cấu hình lưu từ bản cũ chưa có mục này.
-    #[serde(default = "dung")]
-    pub tu_mo_lai: bool,
-    /// Chỉ để giao diện biết đã lưu mật khẩu hay chưa; mật khẩu không bao giờ trả ra ngoài.
+    pub sender_email: String,
+    pub sender_name: String,
+    pub recipients: Vec<String>,
+    /// "dmy", "mdy" or "ymd".
+    pub date_format: String,
+    pub start_with_windows: bool,
+    /// Task Scheduler reopens the app if it is closed. Settings saved by old releases do not have this.
+    #[serde(default = "default_true")]
+    pub auto_relaunch: bool,
+    /// Only tells the UI whether a password is saved; the password itself is never returned.
     #[serde(default)]
-    pub co_mat_khau: bool,
+    pub has_password: bool,
 }
 
-fn dung() -> bool {
+fn default_true() -> bool {
     true
 }
 
-pub fn doc_khoa(c: &Connection, khoa: &str) -> KetQua<Option<String>> {
-    c.query_row("SELECT gia_tri FROM cai_dat WHERE khoa=?1", [khoa], |r| {
+pub fn get_setting(c: &Connection, key: &str) -> AppResult<Option<String>> {
+    c.query_row("SELECT gia_tri FROM cai_dat WHERE khoa=?1", [key], |r| {
         r.get(0)
     })
     .optional()
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-pub fn ghi_khoa(c: &Connection, khoa: &str, gia_tri: &str) -> KetQua<()> {
+pub fn set_setting(c: &Connection, key: &str, value: &str) -> AppResult<()> {
     c.execute(
         "INSERT INTO cai_dat VALUES (?1,?2)
          ON CONFLICT (khoa) DO UPDATE SET gia_tri=excluded.gia_tri",
-        params![khoa, gia_tri],
+        params![key, value],
     )
     .map(|_| ())
-    .map_err(loi)
+    .map_err(err_str)
 }
 
-pub fn doc_cau_hinh(c: &Connection) -> KetQua<CauHinh> {
-    if let Some(s) = doc_khoa(c, "cau_hinh")? {
-        return serde_json::from_str(&s).map_err(loi);
+/// Settings are stored with the key names of the first releases, so files stay readable both ways:
+/// (stored key, field name).
+const STORED_SETTINGS_KEYS: [(&str, &str); 7] = [
+    ("email_gui", "sender_email"),
+    ("ten_gui", "sender_name"),
+    ("email_nhan", "recipients"),
+    ("dinh_dang_ngay", "date_format"),
+    ("tu_khoi_dong", "start_with_windows"),
+    ("tu_mo_lai", "auto_relaunch"),
+    ("co_mat_khau", "has_password"),
+];
+
+fn rename_key(v: &mut serde_json::Value, from: &str, to: &str) {
+    if let Some(o) = v.as_object_mut() {
+        if let Some(x) = o.remove(from) {
+            o.insert(to.into(), x);
+        }
     }
-    Ok(CauHinh {
+}
+
+pub fn load_settings(c: &Connection) -> AppResult<Settings> {
+    if let Some(s) = get_setting(c, "cau_hinh")? {
+        let mut v: serde_json::Value = serde_json::from_str(&s).map_err(err_str)?;
+        for (stored, field) in STORED_SETTINGS_KEYS {
+            rename_key(&mut v, stored, field);
+        }
+        return serde_json::from_value(v).map_err(err_str);
+    }
+    Ok(Settings {
         smtp_host: "smtp.gmail.com".into(),
         smtp_port: 587,
-        email_gui: String::new(),
-        ten_gui: "Nhắc hạn thư bảo lãnh".into(),
-        email_nhan: vec![],
-        dinh_dang_ngay: "dmy".into(),
-        tu_khoi_dong: true,
-        tu_mo_lai: true,
-        co_mat_khau: false,
+        sender_email: String::new(),
+        sender_name: "Nhắc hạn thư bảo lãnh".into(),
+        recipients: vec![],
+        date_format: "dmy".into(),
+        start_with_windows: true,
+        auto_relaunch: true,
+        has_password: false,
     })
 }
 
-pub fn ghi_cau_hinh(c: &Connection, h: &CauHinh) -> KetQua<()> {
-    ghi_khoa(c, "cau_hinh", &serde_json::to_string(h).map_err(loi)?)
+pub fn store_settings(c: &Connection, h: &Settings) -> AppResult<()> {
+    let mut v = serde_json::to_value(h).map_err(err_str)?;
+    for (stored, field) in STORED_SETTINGS_KEYS {
+        rename_key(&mut v, field, stored);
+    }
+    set_setting(c, "cau_hinh", &v.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn kho() -> Connection {
+    fn test_db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
-        khoi_tao(&c).unwrap();
+        init_schema(&c).unwrap();
         c
     }
 
-    fn mau() -> BaoLanh {
-        BaoLanh {
-            so_thu: "MD1".into(),
-            ngay_het_han: "2027-01-20".into(),
-            nhac: lich_truoc("2027-01-20", &[3, 1, 0]).unwrap(),
+    fn sample() -> Guarantee {
+        Guarantee {
+            guarantee_no: "MD1".into(),
+            expiry_date: "2027-01-20".into(),
+            reminders: reminders_before("2027-01-20", &[3, 1, 0]).unwrap(),
             ..Default::default()
         }
     }
 
     #[test]
-    fn mac_dinh_ba_lan_luc_9h() {
-        let t: Vec<_> = lich_mac_dinh("2027-01-20").unwrap().into_iter().map(|n| n.thoi_diem).collect();
+    fn defaults_are_three_reminders_at_9() {
+        let t: Vec<_> = default_reminders("2027-01-20").unwrap().into_iter().map(|n| n.remind_at).collect();
         assert_eq!(t, ["2027-01-08T09:00", "2027-01-09T09:00", "2027-01-10T09:00"]);
     }
 
     #[test]
-    fn nhac_dung_gio_va_khong_trung() {
-        let mut c = kho();
-        luu(&mut c, &mau(), "2027-01-01T08:00").unwrap();
-        assert!(dialog_moi(&c, "2027-01-17T08:59").unwrap().is_empty());
-        let ds = dialog_moi(&c, "2027-01-17T09:00").unwrap();
-        assert_eq!((ds.len(), ds[0].con_ngay), (1, 3));
-        assert!(dialog_moi(&c, "2027-01-17T09:01").unwrap().is_empty());
-        assert_eq!(dialog_dang_hien(&c, "2027-01-17T09:01").unwrap().len(), 1);
-        da_xem(&c, &[ds[0].id]).unwrap();
-        assert!(dialog_dang_hien(&c, "2027-01-17T09:01").unwrap().is_empty());
+    fn reminds_on_time_without_repeats() {
+        let mut c = test_db();
+        save(&mut c, &sample(), "2027-01-01T08:00").unwrap();
+        assert!(new_dialogs(&c, "2027-01-17T08:59").unwrap().is_empty());
+        let list = new_dialogs(&c, "2027-01-17T09:00").unwrap();
+        assert_eq!((list.len(), list[0].days_left), (1, 3));
+        assert!(new_dialogs(&c, "2027-01-17T09:01").unwrap().is_empty());
+        assert_eq!(visible_dialogs(&c, "2027-01-17T09:01").unwrap().len(), 1);
+        mark_seen(&c, &[list[0].id]).unwrap();
+        assert!(visible_dialogs(&c, "2027-01-17T09:01").unwrap().is_empty());
     }
 
     #[test]
-    fn mail_loi_chi_gui_lai_mail() {
-        let mut c = kho();
-        luu(&mut c, &mau(), "2027-01-01T08:00").unwrap();
+    fn failed_mail_only_retries_mail() {
+        let mut c = test_db();
+        save(&mut c, &sample(), "2027-01-01T08:00").unwrap();
         let t = "2027-01-17T09:00";
-        let d = dialog_moi(&c, t).unwrap();
-        da_xem(&c, &[d[0].id]).unwrap();
-        let m = mail_den_han(&c, t).unwrap();
-        mail_hong(&c, &m[0], "mất mạng", t).unwrap();
-        assert!(mail_den_han(&c, t).unwrap().is_empty());
-        assert_eq!(mail_loi(&c).unwrap().so_luong, 1);
-        let m = mail_den_han(&c, "2027-01-17T09:01").unwrap();
+        let d = new_dialogs(&c, t).unwrap();
+        mark_seen(&c, &[d[0].id]).unwrap();
+        let m = due_mails(&c, t).unwrap();
+        mail_failed(&c, &m[0], "mất mạng", t).unwrap();
+        assert!(due_mails(&c, t).unwrap().is_empty());
+        assert_eq!(mail_errors(&c).unwrap().count, 1);
+        let m = due_mails(&c, "2027-01-17T09:01").unwrap();
         assert_eq!(m.len(), 1);
-        assert!(dialog_moi(&c, "2027-01-17T09:01").unwrap().is_empty());
-        mail_xong(&c, m[0].id).unwrap();
-        assert!(mail_den_han(&c, "2027-01-17T10:00").unwrap().is_empty());
+        assert!(new_dialogs(&c, "2027-01-17T09:01").unwrap().is_empty());
+        mail_sent(&c, m[0].id).unwrap();
+        assert!(due_mails(&c, "2027-01-17T10:00").unwrap().is_empty());
     }
 
     #[test]
-    fn may_tat_nhieu_ngay_chi_nhac_mot_lan() {
-        let mut c = kho();
-        luu(&mut c, &mau(), "2027-01-01T08:00").unwrap();
+    fn reminds_once_after_days_off() {
+        let mut c = test_db();
+        save(&mut c, &sample(), "2027-01-01T08:00").unwrap();
         let t = "2027-01-22T10:00";
-        let d = dialog_moi(&c, t).unwrap();
-        assert_eq!((d.len(), d[0].con_ngay), (1, -2));
-        assert_eq!(mail_den_han(&c, t).unwrap().len(), 1);
+        let d = new_dialogs(&c, t).unwrap();
+        assert_eq!((d.len(), d[0].days_left), (1, -2));
+        assert_eq!(due_mails(&c, t).unwrap().len(), 1);
     }
 
     #[test]
-    fn may_tat_lau_mo_lai_chua_co_mang_van_gui_bu() {
-        let mut c = kho();
-        luu(&mut c, &mau(), "2027-01-01T08:00").unwrap();
-        // Mở máy sau 12 ngày, lần gửi đầu hỏng vì chưa có mạng.
+    fn catches_up_after_long_off_without_network() {
+        let mut c = test_db();
+        save(&mut c, &sample(), "2027-01-01T08:00").unwrap();
+        // Turned on after 12 days; the first attempt fails because there is no network yet.
         let t = "2027-02-01T08:00";
-        let m = mail_den_han(&c, t).unwrap();
+        let m = due_mails(&c, t).unwrap();
         assert_eq!(m.len(), 1);
-        mail_hong(&c, &m[0], "mất mạng", t).unwrap();
-        assert_eq!(mail_den_han(&c, "2027-02-01T08:01").unwrap().len(), 1);
-        // Tắt máy thêm 10 ngày khi email còn lỗi: mở lại vẫn gửi tiếp.
+        mail_failed(&c, &m[0], "mất mạng", t).unwrap();
+        assert_eq!(due_mails(&c, "2027-02-01T08:01").unwrap().len(), 1);
+        // Off for 10 more days with the mail still failing: it is still sent afterwards.
         let t = "2027-02-11T08:00";
-        let m = mail_den_han(&c, t).unwrap();
+        let m = due_mails(&c, t).unwrap();
         assert_eq!(m.len(), 1);
-        // Hỏng quá số lần cho phép thì mới ngừng.
-        c.execute("UPDATE nhac SET mail_lan_thu=?1 WHERE id=?2", params![MAIL_THU_TOI_DA, m[0].id]).unwrap();
-        assert!(mail_den_han(&c, t).unwrap().is_empty());
+        // Only gives up after too many failures.
+        c.execute("UPDATE nhac SET mail_lan_thu=?1 WHERE id=?2", params![MAX_MAIL_ATTEMPTS, m[0].id]).unwrap();
+        assert!(due_mails(&c, t).unwrap().is_empty());
     }
 
     #[test]
-    fn ngay_nhac_lay_lan_sap_toi() {
-        let ds = mau().nhac;
-        assert_eq!(ngay_nhac(&ds, "2027-01-17T09:00").unwrap(), "2027-01-19");
-        assert_eq!(ngay_nhac(&ds, "2027-02-01T09:00").unwrap(), "2027-01-20");
-        assert!(ngay_nhac(&[], "2027-02-01T09:00").is_none());
+    fn next_reminder_is_the_upcoming_one() {
+        let list = sample().reminders;
+        assert_eq!(next_reminder(&list, "2027-01-17T09:00").unwrap(), "2027-01-19T09:00");
+        assert_eq!(next_reminder(&list, "2027-02-01T09:00").unwrap(), "2027-01-20T09:00");
+        assert!(next_reminder(&[], "2027-02-01T09:00").is_none());
     }
 
     #[test]
-    fn cau_hinh_ban_cu_mac_dinh_tu_mo_lai() {
-        let c = kho();
-        let mut v = serde_json::to_value(doc_cau_hinh(&c).unwrap()).unwrap();
-        v.as_object_mut().unwrap().remove("tu_mo_lai");
-        ghi_khoa(&c, "cau_hinh", &v.to_string()).unwrap();
-        assert!(doc_cau_hinh(&c).unwrap().tu_mo_lai);
+    fn reads_and_writes_settings_of_old_releases() {
+        let c = test_db();
+        // As written by 1.0.x; the oldest ones have no "tu_mo_lai".
+        let old = r#"{"smtp_host":"smtp.x.vn","smtp_port":465,"email_gui":"a@b.vn","ten_gui":"Lan","email_nhan":["c@d.vn"],"dinh_dang_ngay":"ymd","tu_khoi_dong":false,"tu_mo_lai":false,"co_mat_khau":true}"#;
+        set_setting(&c, "cau_hinh", old).unwrap();
+        let h = load_settings(&c).unwrap();
+        assert_eq!((h.smtp_host.as_str(), h.smtp_port, h.sender_email.as_str(), h.sender_name.as_str()), ("smtp.x.vn", 465, "a@b.vn", "Lan"));
+        assert_eq!((h.recipients.clone(), h.date_format.as_str()), (vec!["c@d.vn".to_string()], "ymd"));
+        assert_eq!((h.start_with_windows, h.auto_relaunch, h.has_password), (false, false, true));
+
+        store_settings(&c, &h).unwrap();
+        let mut stored: serde_json::Value = serde_json::from_str(&get_setting(&c, "cau_hinh").unwrap().unwrap()).unwrap();
+        assert_eq!(stored, serde_json::from_str::<serde_json::Value>(old).unwrap());
+        stored.as_object_mut().unwrap().remove("tu_mo_lai");
+        set_setting(&c, "cau_hinh", &stored.to_string()).unwrap();
+        assert!(load_settings(&c).unwrap().auto_relaunch);
     }
 
     #[test]
-    fn loc_va_phan_trang() {
-        let mut c = kho();
+    fn restores_guarantee_deleted_by_old_release() {
+        let mut c = test_db();
+        c.execute_batch(
+            r#"INSERT INTO luu_tru (id, so_hd, khach_hang, du_an, ngan_hang, so_thu, gia_tri, ty_le_ky_quy, ngay_het_han,
+                can_gia_han, ghi_chu, emails, xoa_luc, nhac)
+             VALUES (5,'HD5','','','','',0,0,'2027-01-20',0,'','[]','2027-01-02T08:00',
+                '[{"thoi_diem":"2027-01-10T09:00","mail_tt":"da_gui","mail_loi":"x","dialog_tt":"da_xem"}]')"#,
+        )
+        .unwrap();
+        let n = get_by_ids(&c, &[5], true).unwrap()[0].reminders[0].clone();
+        assert_eq!(
+            (n.remind_at.as_str(), n.mail_status.as_str(), n.mail_error.as_deref(), n.dialog_status.as_str()),
+            ("2027-01-10T09:00", "da_gui", Some("x"), "da_xem")
+        );
+        restore(&mut c, &[5], "2027-01-11T08:00").unwrap();
+        assert_eq!(all_guarantees(&c).unwrap()[0].reminders[0].mail_status, "da_gui");
+    }
+
+    #[test]
+    fn filter_and_paginate() {
+        let mut c = test_db();
         for i in 0..25 {
-            let b = BaoLanh {
-                so_thu: format!("T{i}"),
-                khach_hang: if i % 2 == 0 { "Hòa Bình" } else { "Đông Á" }.into(),
-                gia_tri: i * 100,
-                ty_le_ky_quy: 10.0,
-                can_gia_han: i < 5,
-                ..mau()
+            let b = Guarantee {
+                guarantee_no: format!("T{i}"),
+                customer: if i % 2 == 0 { "Hòa Bình" } else { "Đông Á" }.into(),
+                amount: i * 100,
+                deposit_rate: 10.0,
+                needs_renewal: i < 5,
+                ..sample()
             };
-            luu(&mut c, &b, "2027-01-01T08:00").unwrap();
+            save(&mut c, &b, "2027-01-01T08:00").unwrap();
         }
-        let q = |tab: &str, trang, loc: &[(&str, &str, &str, &str)]| TruyVan {
+        let q = |tab: &str, page, filters: &[(&str, &str, &str, &str)]| ListQuery {
             tab: tab.into(),
-            sap: String::new(),
-            giam: false,
-            trang,
-            so_dong: 10,
-            loc: loc
+            sort: String::new(),
+            desc: false,
+            page,
+            page_size: 10,
+            filters: filters
                 .iter()
-                .map(|(k, chu, tu, den)| {
-                    (k.to_string(), Loc { chu: chu.to_string(), tu: tu.to_string(), den: den.to_string(), chon: None })
+                .map(|(k, text, from, to)| {
+                    (k.to_string(), ColumnFilter { text: text.to_string(), from: from.to_string(), to: to.to_string(), selected: None })
                 })
                 .collect(),
         };
-        let xem = |q: TruyVan, t: &str| trang_danh_sach(&c, &q, t).unwrap();
+        let view = |q: ListQuery, t: &str| list_page(&c, &q, t).unwrap();
         let t = "2027-01-18T10:00";
-        let r = xem(q("con", 99, &[]), t);
-        assert_eq!((r.tong, r.trang, r.dong.len(), r.con, r.het), (25, 3, 5, 25, 0));
-        assert_eq!(r.dong[0].nhac.len(), 3);
-        // Tổng tính trên cả tab chứ không chỉ 5 dòng của trang này, và theo bộ lọc.
-        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (30000.0, 3000.0));
-        let r = xem(q("con", 1, &[("gia_tri", "", "500", "700")]), t);
-        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (1800.0, 180.0));
-        let r = xem(q("het", 1, &[]), t);
-        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (0.0, 0.0));
-        // Đúng ngày hết hạn vẫn còn hạn, hôm sau mới hết.
-        assert_eq!(xem(q("con", 1, &[]), "2027-01-20T23:59").tong, 25);
-        assert_eq!(xem(q("het", 1, &[]), "2027-01-21T00:00").tong, 25);
-        assert_eq!(xem(q("con", 1, &[("khach_hang", "dong a", "", "")]), t).tong, 12);
-        assert_eq!(xem(q("con", 1, &[("gia_tri", "", "500", "700"), ("khach_hang", "HOA", "", "")]), t).tong, 1);
-        assert_eq!(xem(q("con", 1, &[("ky_quy", "", "", "20")]), t).tong, 3);
-        assert_eq!(xem(q("con", 1, &[("gia_han", "co", "", "")]), t).tong, 5);
-        assert_eq!(xem(q("con", 1, &[("nhac", "", "2027-01-19", "2027-01-19")]), t).tong, 25);
-        assert_eq!(xem(q("con", 1, &[("nhac", "", "2027-01-20", "")]), t).tong, 0);
-        assert_eq!(xem(q("con", 1, &[("so_thu", "%' OR 1=1", "", "")]), t).tong, 0);
-        let sap = |sap: &str, giam| {
-            let r = xem(TruyVan { sap: sap.into(), giam, ..q("con", 1, &[]) }, t);
-            (r.dong[0].khach_hang.clone(), r.dong[0].gia_tri)
+        let r = view(q("active", 99, &[]), t);
+        assert_eq!((r.total, r.page, r.rows.len(), r.active, r.expired), (25, 3, 5, 25, 0));
+        assert_eq!(r.rows[0].reminders.len(), 3);
+        // Totals cover the whole tab, not just the 5 rows of this page, and follow the filters.
+        assert_eq!((r.total_amount, r.total_deposit), (30000.0, 3000.0));
+        let r = view(q("active", 1, &[("amount", "", "500", "700")]), t);
+        assert_eq!((r.total_amount, r.total_deposit), (1800.0, 180.0));
+        let r = view(q("expired", 1, &[]), t);
+        assert_eq!((r.total_amount, r.total_deposit), (0.0, 0.0));
+        // Still active on the expiry date itself, expired the day after.
+        assert_eq!(view(q("active", 1, &[]), "2027-01-20T23:59").total, 25);
+        assert_eq!(view(q("expired", 1, &[]), "2027-01-21T00:00").total, 25);
+        assert_eq!(view(q("active", 1, &[("customer", "dong a", "", "")]), t).total, 12);
+        assert_eq!(view(q("active", 1, &[("amount", "", "500", "700"), ("customer", "HOA", "", "")]), t).total, 1);
+        assert_eq!(view(q("active", 1, &[("deposit", "", "", "20")]), t).total, 3);
+        assert_eq!(view(q("active", 1, &[("needs_renewal", "yes", "", "")]), t).total, 5);
+        assert_eq!(view(q("active", 1, &[("next_reminder", "", "2027-01-19", "2027-01-19")]), t).total, 25);
+        assert_eq!(view(q("active", 1, &[("next_reminder", "", "2027-01-20", "")]), t).total, 0);
+        assert_eq!(view(q("active", 1, &[("guarantee_no", "%' OR 1=1", "", "")]), t).total, 0);
+        let sort = |sort: &str, desc| {
+            let r = view(ListQuery { sort: sort.into(), desc, ..q("active", 1, &[]) }, t);
+            (r.rows[0].customer.clone(), r.rows[0].amount)
         };
-        assert_eq!(sap("gia_tri", false).1, 0);
-        assert_eq!(sap("gia_tri", true).1, 2400);
-        assert_eq!(sap("khach_hang", false).0, "Đông Á");
-        assert_eq!(sap("khach_hang", true).0, "Hòa Bình");
-        let ten = ["so_hd", "du_an", "loai", "ngan_hang", "so_thu", "phat_hanh", "ty_le", "ky_quy", "het_han", "gia_han", "nhac", "ghi_chu"];
-        for k in ten {
-            for tab in ["con", "het", "xoa"] {
-                trang_danh_sach(&c, &TruyVan { sap: k.into(), ..q(tab, 1, &[]) }, t).unwrap();
+        assert_eq!(sort("amount", false).1, 0);
+        assert_eq!(sort("amount", true).1, 2400);
+        assert_eq!(sort("customer", false).0, "Đông Á");
+        assert_eq!(sort("customer", true).0, "Hòa Bình");
+        let keys = ["contract_no", "customer", "project", "guarantee_type", "bank", "guarantee_no", "issue_date", "amount", "deposit_rate", "deposit", "expiry_date", "needs_renewal", "next_reminder", "note"];
+        for k in keys {
+            for tab in ["active", "expired", "deleted"] {
+                list_page(&c, &ListQuery { sort: k.into(), ..q(tab, 1, &[]) }, t).unwrap();
             }
         }
-        assert!(trang_danh_sach(&c, &TruyVan { sap: "id; DROP".into(), ..q("con", 1, &[]) }, t).is_err());
-        assert_eq!(loc_ids(&c, &q("con", 1, &[]), t).unwrap().len(), 25);
-        assert_eq!(goi_y(&c).unwrap()["khach_hang"], ["Hòa Bình", "Đông Á"]);
+        assert!(list_page(&c, &ListQuery { sort: "id; DROP".into(), ..q("active", 1, &[]) }, t).is_err());
+        assert_eq!(matching_ids(&c, &q("active", 1, &[]), t).unwrap().len(), 25);
+        assert_eq!(suggestions(&c).unwrap()["customer"], ["Hòa Bình", "Đông Á"]);
     }
 
     #[test]
-    fn dung_truy_van_cu_roi_van_dung_tiep() {
+    fn cancelled_query_leaves_connection_usable() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
-        let c = kho();
-        let dai = || {
+        let c = test_db();
+        let slow_query = || {
             c.query_row(
                 "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<300000) SELECT COUNT(*) FROM t",
                 [],
                 |r| r.get::<_, i64>(0),
             )
-            .map_err(loi)
+            .map_err(err_str)
         };
-        let cu = Arc::new(AtomicBool::new(false));
-        let co = cu.clone();
-        let r = dung_khi(&c, move || co.load(Ordering::Relaxed), || {
-            cu.store(true, Ordering::Relaxed);
-            dai()
+        let is_stale = Arc::new(AtomicBool::new(false));
+        let flag = is_stale.clone();
+        let r = run_cancellable(&c, move || flag.load(Ordering::Relaxed), || {
+            is_stale.store(true, Ordering::Relaxed);
+            slow_query()
         });
         assert!(r.is_err());
-        assert!(dung_khi(&c, || true, || -> KetQua<()> { panic!("không được chạy") }).is_err());
-        // Gỡ xong thì kết nối dùng bình thường.
-        assert_eq!(dai().unwrap(), 300000);
-        assert_eq!(dung_khi(&c, || false, dai).unwrap(), 300000);
+        assert!(run_cancellable(&c, || true, || -> AppResult<()> { panic!("không được chạy") }).is_err());
+        // The connection works normally once the handler is cleared.
+        assert_eq!(slow_query().unwrap(), 300000);
+        assert_eq!(run_cancellable(&c, || false, slow_query).unwrap(), 300000);
     }
 
     #[test]
-    fn ghi_chu_toi_da_1000_ky_tu() {
-        let mut c = kho();
-        let mut luu_dai = |n: usize| {
-            let b = BaoLanh { ghi_chu: format!(" {}\n", "ữ".repeat(n)), ..mau() };
-            luu(&mut c, &b, "2027-01-01T08:00")
+    fn note_is_limited_to_1000_chars() {
+        let mut c = test_db();
+        let mut save_long = |n: usize| {
+            let b = Guarantee { note: format!(" {}\n", "ữ".repeat(n)), ..sample() };
+            save(&mut c, &b, "2027-01-01T08:00")
         };
-        assert!(luu_dai(1000).is_ok());
-        assert!(luu_dai(1001).unwrap_err().contains("1001"));
+        assert!(save_long(1000).is_ok());
+        assert!(save_long(1001).unwrap_err().contains("1001"));
     }
 
     #[test]
-    fn mac_dinh_gan_han_nhat_len_dau() {
-        let mut c = kho();
+    fn nearest_expiry_comes_first() {
+        let mut c = test_db();
         for d in ["2027-03-01", "2027-01-05", "2027-01-20", "2026-12-01", "2027-01-10"] {
-            let b = BaoLanh { ngay_het_han: d.into(), nhac: vec![], ..mau() };
-            luu(&mut c, &b, "2026-11-01T08:00").unwrap();
+            let b = Guarantee { expiry_date: d.into(), reminders: vec![], ..sample() };
+            save(&mut c, &b, "2026-11-01T08:00").unwrap();
         }
-        let xem = |tab: &str| -> Vec<String> {
-            let q = TruyVan { tab: tab.into(), so_dong: 10, ..Default::default() };
-            let r = trang_danh_sach(&c, &q, "2027-01-10T08:00").unwrap();
-            r.dong.into_iter().map(|b| b.ngay_het_han).collect()
+        let view = |tab: &str| -> Vec<String> {
+            let q = ListQuery { tab: tab.into(), page_size: 10, ..Default::default() };
+            let r = list_page(&c, &q, "2027-01-10T08:00").unwrap();
+            r.rows.into_iter().map(|b| b.expiry_date).collect()
         };
-        assert_eq!(xem("con"), ["2027-01-10", "2027-01-20", "2027-03-01"]);
-        assert_eq!(xem("het"), ["2027-01-05", "2026-12-01"]);
+        assert_eq!(view("active"), ["2027-01-10", "2027-01-20", "2027-03-01"]);
+        assert_eq!(view("expired"), ["2027-01-05", "2026-12-01"]);
     }
 
     #[test]
-    fn xoa_khoi_phuc_va_tu_don() {
-        let mut c = kho();
-        let mut b = mau();
-        b.ghi_chu = "giữ nguyên".into();
+    fn delete_restore_and_clean_up() {
+        let mut c = test_db();
+        let mut b = sample();
+        b.note = "giữ nguyên".into();
         b.emails = vec!["a@b.vn".into()];
-        let id = luu(&mut c, &b, "2027-01-01T08:00").unwrap();
-        let d = dialog_moi(&c, "2027-01-17T09:00").unwrap();
-        da_xem(&c, &[d[0].id]).unwrap();
-        let truoc = danh_sach(&c).unwrap();
+        let id = save(&mut c, &b, "2027-01-01T08:00").unwrap();
+        let d = new_dialogs(&c, "2027-01-17T09:00").unwrap();
+        mark_seen(&c, &[d[0].id]).unwrap();
+        let before = all_guarantees(&c).unwrap();
 
-        assert_eq!(xoa(&mut c, &[id], "2027-01-17T10:00").unwrap(), 1);
-        assert!(danh_sach(&c).unwrap().is_empty());
-        // Đã xóa thì không nhắc.
-        assert!(dialog_moi(&c, "2027-01-19T09:00").unwrap().is_empty());
-        assert!(mail_den_han(&c, "2027-01-19T09:00").unwrap().is_empty());
-        let q = TruyVan { tab: "xoa".into(), trang: 1, so_dong: 10, ..Default::default() };
-        let r = trang_danh_sach(&c, &q, "2027-01-19T09:00").unwrap();
-        assert_eq!((r.tong, r.xoa, r.dong[0].nhac.len()), (1, 1, 3));
-        assert_eq!((r.tong_gia_tri, r.tong_ky_quy), (0.0, 0.0));
-        assert_eq!(r.dong[0].xoa_luc.as_deref(), Some("2027-01-17T10:00"));
-        assert_eq!(r.dong[0].ngay_nhac_gia_han.as_deref(), Some("2027-01-20"));
-        // Xem chi tiết thư đã xóa cũng có đủ lịch nhắc.
-        let ct = &theo_ids(&c, &[id], true).unwrap()[0];
-        assert_eq!((ct.nhac.len(), ct.xoa_luc.is_some(), ct.ghi_chu.as_str()), (3, true, "giữ nguyên"));
+        assert_eq!(archive(&mut c, &[id], "2027-01-17T10:00").unwrap(), 1);
+        assert!(all_guarantees(&c).unwrap().is_empty());
+        // No reminders once deleted.
+        assert!(new_dialogs(&c, "2027-01-19T09:00").unwrap().is_empty());
+        assert!(due_mails(&c, "2027-01-19T09:00").unwrap().is_empty());
+        let q = ListQuery { tab: "deleted".into(), page: 1, page_size: 10, ..Default::default() };
+        let r = list_page(&c, &q, "2027-01-19T09:00").unwrap();
+        assert_eq!((r.total, r.deleted, r.rows[0].reminders.len()), (1, 1, 3));
+        assert_eq!((r.total_amount, r.total_deposit), (0.0, 0.0));
+        assert_eq!(r.rows[0].deleted_at.as_deref(), Some("2027-01-17T10:00"));
+        assert_eq!(r.rows[0].next_reminder_at.as_deref(), Some("2027-01-20T09:00"));
+        // Details of a deleted guarantee include its reminders.
+        let detail = &get_by_ids(&c, &[id], true).unwrap()[0];
+        assert_eq!((detail.reminders.len(), detail.deleted_at.is_some(), detail.note.as_str()), (3, true, "giữ nguyên"));
 
-        assert_eq!(khoi_phuc(&mut c, &[id], "2027-01-19T10:00").unwrap(), 1);
-        let sau = danh_sach(&c).unwrap();
-        assert_eq!((sau[0].id, &sau[0].ghi_chu, &sau[0].emails), (truoc[0].id, &truoc[0].ghi_chu, &truoc[0].emails));
-        let tt: Vec<_> = sau[0].nhac.iter().map(|n| n.dialog_tt.as_str()).collect();
-        assert_eq!(tt, ["da_xem", "bo_qua", "cho"]);
-        assert_eq!(dialog_moi(&c, "2027-01-20T09:00").unwrap().len(), 1);
+        assert_eq!(restore(&mut c, &[id], "2027-01-19T10:00").unwrap(), 1);
+        let after = all_guarantees(&c).unwrap();
+        assert_eq!((after[0].id, &after[0].note, &after[0].emails), (before[0].id, &before[0].note, &before[0].emails));
+        let status: Vec<_> = after[0].reminders.iter().map(|n| n.dialog_status.as_str()).collect();
+        assert_eq!(status, ["da_xem", "bo_qua", "cho"]);
+        assert_eq!(new_dialogs(&c, "2027-01-20T09:00").unwrap().len(), 1);
 
-        xoa(&mut c, &[id], "2027-02-01T10:00").unwrap();
-        assert_eq!(don_luu_tru(&c, "2027-03-03T09:59").unwrap(), 0);
-        assert_eq!(don_luu_tru(&c, "2027-03-03T10:00").unwrap(), 1);
-        let id = luu(&mut c, &b, "2027-01-01T08:00").unwrap();
-        xoa(&mut c, &[id], "2027-01-02T08:00").unwrap();
-        assert_eq!(xoa_vinh_vien(&mut c, &[id]).unwrap(), 1);
-        assert_eq!(khoi_phuc(&mut c, &[id], "2027-01-02T08:00").unwrap(), 0);
+        archive(&mut c, &[id], "2027-02-01T10:00").unwrap();
+        assert_eq!(clean_archive(&c, "2027-03-03T09:59").unwrap(), 0);
+        assert_eq!(clean_archive(&c, "2027-03-03T10:00").unwrap(), 1);
+        let id = save(&mut c, &b, "2027-01-01T08:00").unwrap();
+        archive(&mut c, &[id], "2027-01-02T08:00").unwrap();
+        assert_eq!(purge(&mut c, &[id]).unwrap(), 1);
+        assert_eq!(restore(&mut c, &[id], "2027-01-02T08:00").unwrap(), 0);
     }
 
     #[test]
-    fn nhac_lai_sau() {
-        let mut c = kho();
-        luu(&mut c, &mau(), "2027-01-01T08:00").unwrap();
-        let d = dialog_moi(&c, "2027-01-17T09:00").unwrap();
-        nhac_lai(&c, &[d[0].id], "2027-01-17T09:30").unwrap();
-        assert!(dialog_moi(&c, "2027-01-17T09:29").unwrap().is_empty());
-        assert_eq!(dialog_moi(&c, "2027-01-17T09:30").unwrap().len(), 1);
+    fn snooze_brings_reminder_back() {
+        let mut c = test_db();
+        save(&mut c, &sample(), "2027-01-01T08:00").unwrap();
+        let d = new_dialogs(&c, "2027-01-17T09:00").unwrap();
+        snooze(&c, &[d[0].id], "2027-01-17T09:30").unwrap();
+        assert!(new_dialogs(&c, "2027-01-17T09:29").unwrap().is_empty());
+        assert_eq!(new_dialogs(&c, "2027-01-17T09:30").unwrap().len(), 1);
     }
 
     #[test]
-    fn sua_ban_ghi_giu_trang_thai_va_doi_lich() {
-        let mut c = kho();
-        let mut b = mau();
-        b.nhac.push(Nhac { thoi_diem: "2027-01-11T09:00".into(), ..Default::default() });
-        b.id = luu(&mut c, &b, "2027-01-12T08:00").unwrap();
-        let ds = danh_sach(&c).unwrap();
-        assert_eq!(ds[0].nhac.len(), 4);
-        assert_eq!(ds[0].nhac[0].dialog_tt, "bo_qua"); // mốc đã qua lúc tạo
-        let d = dialog_moi(&c, "2027-01-17T09:00").unwrap();
-        da_xem(&c, &[d[0].id]).unwrap();
-        // Lưu lại không đổi lịch: không nhắc lại lần đã xem.
-        luu(&mut c, &b, "2027-01-17T09:05").unwrap();
-        assert!(dialog_moi(&c, "2027-01-17T09:06").unwrap().is_empty());
-        // Gia hạn: lịch cũ bị thay hết.
-        b.ngay_het_han = "2027-06-20".into();
-        b.nhac = lich_mac_dinh(&b.ngay_het_han).unwrap();
-        luu(&mut c, &b, "2027-01-17T09:10").unwrap();
-        assert!(dialog_moi(&c, "2027-01-20T09:00").unwrap().is_empty());
-        assert_eq!(danh_sach(&c).unwrap()[0].nhac.len(), 3);
-        assert_eq!(xoa(&mut c, &[b.id, 999], "2027-01-17T09:20").unwrap(), 1);
+    fn editing_keeps_status_and_replaces_schedule() {
+        let mut c = test_db();
+        let mut b = sample();
+        b.reminders.push(Reminder { remind_at: "2027-01-11T09:00".into(), ..Default::default() });
+        b.id = save(&mut c, &b, "2027-01-12T08:00").unwrap();
+        let list = all_guarantees(&c).unwrap();
+        assert_eq!(list[0].reminders.len(), 4);
+        assert_eq!(list[0].reminders[0].dialog_status, "bo_qua"); // already past when created
+        let d = new_dialogs(&c, "2027-01-17T09:00").unwrap();
+        mark_seen(&c, &[d[0].id]).unwrap();
+        // Saving without changing the schedule does not repeat a seen reminder.
+        save(&mut c, &b, "2027-01-17T09:05").unwrap();
+        assert!(new_dialogs(&c, "2027-01-17T09:06").unwrap().is_empty());
+        // Renewal: the old schedule is fully replaced.
+        b.expiry_date = "2027-06-20".into();
+        b.reminders = default_reminders(&b.expiry_date).unwrap();
+        save(&mut c, &b, "2027-01-17T09:10").unwrap();
+        assert!(new_dialogs(&c, "2027-01-20T09:00").unwrap().is_empty());
+        assert_eq!(all_guarantees(&c).unwrap()[0].reminders.len(), 3);
+        assert_eq!(archive(&mut c, &[b.id, 999], "2027-01-17T09:20").unwrap(), 1);
         let n: i64 = c.query_row("SELECT COUNT(*) FROM nhac", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0);
     }

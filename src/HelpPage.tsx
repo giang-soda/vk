@@ -1,11 +1,11 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { type ReactNode, useEffect, useState } from "react";
 
-/** Đổi cách hoạt động của ứng dụng thì sửa lại mục tương ứng ở đây. */
-const NHOM: { ten: string; muc: [string, ReactNode][] }[] = [
+/** When the app's behaviour changes, update the matching topic here. */
+const TOPICS: { name: string; items: [string, ReactNode][] }[] = [
   {
-    ten: "Khi nào được nhắc",
-    muc: [
+    name: "Khi nào được nhắc",
+    items: [
       ["Tắt máy thì có nhắc không?", "Không. Máy tắt, đang ngủ hoặc ứng dụng đã thoát thì không có thông báo nào được gửi. Khi máy bật và ứng dụng chạy lại, các lần nhắc bị lỡ sẽ được gửi bù."],
       ["Lỡ nhiều lần nhắc thì sao?", "Mỗi thư bảo lãnh chỉ nhắc bù một lần, theo lần nhắc gần nhất. Số ngày còn lại được tính theo hôm nay. Lỡ từ 2 thư trở lên thì email gửi bù được gộp lại."],
       ["Đóng cửa sổ có làm ngừng nhắc không?", "Không. Ứng dụng vẫn chạy ở khay hệ thống, cạnh đồng hồ. Bấm biểu tượng ở đó để mở lại. Chỉ khi bấm chuột phải và chọn Thoát thì mới ngừng nhắc."],
@@ -16,16 +16,16 @@ const NHOM: { ten: string; muc: [string, ReactNode][] }[] = [
     ],
   },
   {
-    ten: "Thông báo trên màn hình",
-    muc: [
+    name: "Thông báo trên màn hình",
+    items: [
       ["Bấm vào toast hoặc “Xem chi tiết” thì sao?", "Ứng dụng mở đúng thư bảo lãnh đó và tính là đã xem. Nếu thư đã bị xóa thì chỉ xem được, không sửa được. Khi có hơn 3 thư đến giờ cùng lúc, chỉ có một toast chung và bấm vào toast đó chỉ mở ứng dụng."],
       ["Đóng cửa sổ nhắc bằng nút X có phải là đã xem không?", "Không. Ứng dụng sẽ nhắc lại sau 30 phút. Bấm “Đã xem” để dừng lần nhắc đó, các lần nhắc sau vẫn diễn ra."],
       ["Không thấy toast?", "Kiểm tra chế độ Không làm phiền của Windows. Có thể bấm “Lưu và thông báo thử trên Windows” trong Cấu hình để thử."],
     ],
   },
   {
-    ten: "Email",
-    muc: [
+    name: "Email",
+    items: [
       ["Làm sao để nhận thông báo qua email?", "Phải cài đặt email trong trang Cấu hình: email gửi, mật khẩu ứng dụng và ít nhất một email nhận mặc định. Chưa cài đủ thì chỉ có thông báo trên màn hình máy này."],
       ["Cách cài đặt với Gmail", (
         <ol>
@@ -45,74 +45,84 @@ const NHOM: { ten: string; muc: [string, ReactNode][] }[] = [
     ],
   },
   {
-    ten: "Danh sách và Đã xóa",
-    muc: [
+    name: "Danh sách và Đã xóa",
+    items: [
       ["Mở nhanh một thư bảo lãnh", "Bấm đúp vào dòng để sửa, ở trang Đã xóa là để xem. Ghi chú dài chỉ hiện 2 dòng, rê chuột vào để xem đủ."],
       ["Tạo bản sao dùng khi nào?", "Khi thư mới gần giống thư đã có. Bản sao được lưu ngay kèm lịch nhắc rồi mở ra để sửa, nên nếu không cần nữa thì hãy bấm Xóa trong form. Bấm Hủy thì bản sao vẫn còn và vẫn được nhắc hạn."],
       ["Lọc có cần gõ dấu không?", "Không. Gõ “hoa binh” vẫn tìm được “Hòa Bình”, không phân biệt chữ hoa chữ thường."],
       ["Vì sao ẩn cột thì danh sách thay đổi?", "Ẩn một cột sẽ bỏ luôn lọc và sắp xếp của cột đó. Ẩn “Bộ lọc” thì bỏ mọi lọc đang dùng."],
       ["Dòng “Tổng” ở cuối bảng tính trên những thư nào?", "Mọi thư của danh sách đang xem, gồm cả các trang khác. HĐ còn hạn, HĐ hết hạn và Đã xóa tính riêng. Khi lọc thì chỉ tính các thư khớp bộ lọc."],
-      ["Ngày nhắc gia hạn lấy từ đâu?", "Là ngày của lần nhắc sắp tới trong lịch nhắc. Muốn đổi, hãy sửa lịch nhắc."],
+      ["Ngày nhắc gia hạn lấy từ đâu?", "Là ngày giờ của lần nhắc sắp tới trong lịch nhắc, hoặc lần cuối nếu đã nhắc hết. Muốn đổi, hãy sửa lịch nhắc."],
       ["Khi nào hiện chữ đỏ “Còn … ngày”?", "Từ 12 ngày trước ngày hết hạn, cùng lúc với lần nhắc mặc định đầu tiên. Chữ này có ở danh sách và trong form."],
       ["Đúng ngày hết hạn thì nằm ở đâu?", "Vẫn ở “HĐ còn hạn”. Sang ngày hôm sau mới chuyển qua “HĐ hết hạn”."],
       ["Xóa rồi có lấy lại được không?", "Được, trong 30 ngày, ở trang Đã xóa. Trong thời gian đó thư không được nhắc. Khi khôi phục, các lần nhắc đã trôi qua không được nhắc bù."],
     ],
   },
   {
-    ten: "Danh mục và Excel",
-    muc: [
+    name: "Danh mục và Excel",
+    items: [
       ["Vì sao không xóa được một giá trị trong Danh mục?", "Vẫn còn thư bảo lãnh đang dùng, kể cả thư ở trang Đã xóa. Đổi giá trị của các thư đó, hoặc xóa vĩnh viễn, rồi xóa lại."],
       ["Đổi tên giá trị trong Danh mục", "Tên mới hiện ngay ở mọi thư đang dùng giá trị đó."],
       ["Nhập Excel có bị trùng không?", "Không. Dòng có số thư bảo lãnh đã có trong sổ sẽ được bỏ qua. Trước khi nhập, ứng dụng liệt kê dòng trùng, dòng lỗi và giá trị mới sẽ thêm vào Danh mục."],
-      ["Cột “Ngày nhắc gia hạn” trong file Excel", "Khi nhập, ngày này trở thành một lần nhắc lúc 09:00."],
+      ["Cột “Ngày nhắc gia hạn” trong file Excel", "Chỉ chứa một lần nhắc, gồm ngày và giờ. Chỉ có ngày thì nhắc lúc 09:00."],
+      ["Cột “Lịch nhắc thêm” và “Email nhận thêm” trong file Excel", "Không bắt buộc. Mỗi ô có thể có nhiều giá trị, cách nhau bằng dấu chấm phẩy, ví dụ “10/01/2027 08:30; 15/01/2027”. Lần nhắc chỉ có ngày thì nhắc lúc 09:00."],
+      ["Nhập Excel có tự đặt lịch nhắc không?", "Chỉ lấy lịch có trong file. Muốn thêm 3 lần nhắc mặc định thì đánh dấu ô đó trong hộp thoại nhập."],
       ["Cột “Ghi chú” trong file Excel", "Không bắt buộc. File không có cột này, hoặc ô để trống, vẫn nhập bình thường. Mỗi ghi chú tối đa 1000 ký tự."],
-      ["File Excel xuất ra có đủ thông tin không?", "Không có email nhận thêm và lịch nhắc đầy đủ. Vì vậy không dùng file này để sao lưu, xem mục Dữ liệu."],
+      ["File Excel xuất ra có đủ thông tin không?", "Có đủ thông tin của từng thư, gồm cả lịch nhắc và email nhận thêm. Không gồm thư ở trang Đã xóa, trang Cấu hình và các giá trị Danh mục chưa thư nào dùng."],
     ],
   },
   {
-    ten: "Dữ liệu và nhiều máy",
-    muc: [
-      ["Dữ liệu nằm ở đâu?", <>Chỉ trên máy này, trong file <code>%APPDATA%\vn.sotheodoi.thubaolanh\du-lieu.db</code>.</>],
-      ["Sao lưu hoặc chuyển sang máy khác", "Thoát ứng dụng ở cả hai máy, chép file trên sang cùng vị trí ở máy mới, rồi nhập lại mật khẩu ứng dụng email trong Cấu hình."],
+    name: "Sao lưu và nhiều máy",
+    items: [
+      ["Sao lưu dữ liệu", "Ở trang Danh sách, bấm “Xuất Excel”, chọn “Tất cả, gồm còn hạn và hết hạn”, rồi cất file ở nơi an toàn. Nên làm định kỳ."],
+      ["Chuyển sang máy khác", (
+        <ol>
+          <li>Ở máy cũ, xuất Excel như mục Sao lưu dữ liệu, rồi chép file sang máy mới.</li>
+          <li>Ở máy mới, cài ứng dụng rồi nhập lại Cấu hình, gồm cả mật khẩu ứng dụng email.</li>
+          <li>Nếu Danh mục ở máy cũ để “Chọn nhiều” thì chọn giống vậy ở máy mới.</li>
+          <li>Bấm “Nhập Excel” ở trang Danh sách và chọn file đó. Lịch nhắc và email nhận thêm được giữ nguyên.</li>
+          <li>Gỡ ứng dụng ở máy cũ nếu không dùng nữa, để người nhận không bị nhắc trùng.</li>
+        </ol>
+      )],
       ["Cài trên nhiều máy thì sao?", "Các máy không tự đồng bộ. Nếu hai máy có cùng dữ liệu, mỗi máy sẽ tự gửi email, người nhận sẽ bị trùng."],
       ["Cập nhật phiên bản mới", "Chạy bộ cài mới, không cần gỡ bản cũ. Dữ liệu được giữ nguyên."],
     ],
   },
 ];
 
-export function TrangTroGiup() {
-  /** -1 là phần giới thiệu. */
-  const [chon, setChon] = useState(-1);
-  const [phienBan, setPhienBan] = useState("");
+export function HelpPage() {
+  /** -1 is the introduction. */
+  const [selected, setSelected] = useState(-1);
+  const [version, setVersion] = useState("");
   useEffect(() => {
-    getVersion().then(setPhienBan, () => {});
+    getVersion().then(setVersion, () => {});
   }, []);
-  const n = NHOM[chon];
+  const n = TOPICS[selected];
 
   return (
-    <main className="danh-muc">
+    <main className="split-page">
       <nav aria-label="Trợ giúp">
         <h2>Trợ giúp</h2>
-        {["Giới thiệu", ...NHOM.map((x) => x.ten)].map((ten, i) => (
-          <button key={ten} aria-current={chon === i - 1 ? "true" : undefined} onClick={() => setChon(i - 1)}>{ten}</button>
+        {["Giới thiệu", ...TOPICS.map((x) => x.name)].map((name, i) => (
+          <button key={name} aria-current={selected === i - 1 ? "true" : undefined} onClick={() => setSelected(i - 1)}>{name}</button>
         ))}
       </nav>
       {n ? (
-        <section key={n.ten} className="tro-giup">
-          <h2>{n.ten}</h2>
+        <section key={n.name} className="help">
+          <h2>{n.name}</h2>
           <dl>
-            {n.muc.map(([hoi, dap]) => <div key={hoi}><dt>{hoi}</dt><dd>{dap}</dd></div>)}
+            {n.items.map(([question, answer]) => <div key={question}><dt>{question}</dt><dd>{answer}</dd></div>)}
           </dl>
         </section>
       ) : (
-        <section key="gioi-thieu" className="tro-giup">
+        <section key="intro" className="help">
           <h2>Soda - Sổ theo dõi thư bảo lãnh</h2>
-          {phienBan && <small>Phiên bản {phienBan}</small>}
+          {version && <small>Phiên bản {version}</small>}
           <p>
             Ứng dụng quản lý thư bảo lãnh của các hợp đồng và nhắc trước khi thư hết hạn, qua email, toast của Windows và
             cửa sổ nhắc luôn nổi trên màn hình.
           </p>
-          <div className="luu-y">
+          <div className="callout">
             <b>Máy phải bật và ứng dụng phải đang chạy thì mới nhắc được.</b>
             <p>Nếu máy tắt lúc đến giờ, thông báo và email sẽ được gửi bù khi máy bật và ứng dụng chạy lại.</p>
           </div>

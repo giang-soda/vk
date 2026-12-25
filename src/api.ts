@@ -2,172 +2,175 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { createContext, useContext, useEffect } from "react";
 
-export interface Nhac {
+export interface Reminder {
   id: number;
-  thoi_diem: string; // YYYY-MM-DDTHH:MM
-  mail_tt: string;
-  mail_loi: string | null;
-  dialog_tt: string;
+  remind_at: string; // YYYY-MM-DDTHH:MM
+  mail_status: string;
+  mail_error: string | null;
+  dialog_status: string;
 }
 
-export interface BaoLanh {
+export interface Guarantee {
   id: number;
-  so_hd: string;
-  khach_hang: string;
-  du_an: string;
-  /** Các giá trị đã chọn theo khóa của danh mục, ví dụ "loai_bao_lanh". */
-  danh_muc: Record<string, DaChon[]>;
-  ngan_hang: string;
-  so_thu: string;
-  ngay_phat_hanh: string | null; // YYYY-MM-DD
-  gia_tri: number;
-  ty_le_ky_quy: number; // phần trăm
-  ngay_het_han: string;
-  can_gia_han: boolean;
-  ngay_nhac_gia_han: string | null; // tính từ lịch nhắc
-  ghi_chu: string;
+  contract_no: string;
+  customer: string;
+  project: string;
+  /** Selected values by category key, for example "loai_bao_lanh". */
+  categories: Record<string, SelectedValue[]>;
+  bank: string;
+  guarantee_no: string;
+  issue_date: string | null; // YYYY-MM-DD
+  amount: number;
+  deposit_rate: number; // percent
+  expiry_date: string;
+  needs_renewal: boolean;
+  next_reminder_at: string | null; // YYYY-MM-DDTHH:MM, computed from the reminders
+  note: string;
   emails: string[];
-  nhac: Nhac[];
-  xoa_luc: string | null;
+  reminders: Reminder[];
+  deleted_at: string | null;
 }
 
-export interface DaChon { id: number; ten: string }
+/** Key of the "Loại bảo lãnh" category, same as in category.rs. */
+export const GUARANTEE_TYPE = "loai_bao_lanh";
 
-/** Tên các giá trị đã chọn trong một danh mục, nối bằng "; ". */
-export const tenDaChon = (b: BaoLanh, khoa: string) => (b.danh_muc[khoa] ?? []).map((x) => x.ten).join("; ");
+export interface SelectedValue { id: number; name: string }
 
-export interface GiaTri {
+/** Names of the values selected in a category, joined with "; ". */
+export const selectedNames = (b: Guarantee, key: string) => (b.categories[key] ?? []).map((x) => x.name).join("; ");
+
+export interface CategoryValue {
   id: number;
-  ten: string;
-  dang_dung: number;
-  da_xoa: number;
+  name: string;
+  in_use: number;
+  deleted: number;
 }
 
-export interface DanhMuc {
-  khoa: string;
-  ten: string;
-  nhieu: boolean;
-  gia_tri: GiaTri[];
+export interface Category {
+  key: string;
+  name: string;
+  multiple: boolean;
+  values: CategoryValue[];
 }
 
-export interface TrangDanhSach {
-  dong: BaoLanh[];
-  trang: number;
-  tong: number;
-  tong_gia_tri: number;
-  tong_ky_quy: number;
-  con: number;
-  het: number;
-  xoa: number;
+export interface GuaranteePage {
+  rows: Guarantee[];
+  page: number;
+  total: number;
+  total_amount: number;
+  total_deposit: number;
+  active: number;
+  expired: number;
+  deleted: number;
 }
 
-export interface NhacDenHan {
+export interface DueReminder {
   id: number;
-  con_ngay: number;
-  bao_lanh: BaoLanh;
+  days_left: number;
+  guarantee: Guarantee;
 }
 
-export interface CauHinh {
+export interface Settings {
   smtp_host: string;
   smtp_port: number;
-  email_gui: string;
-  ten_gui: string;
-  email_nhan: string[];
-  dinh_dang_ngay: DinhDang;
-  tu_khoi_dong: boolean;
-  tu_mo_lai: boolean;
-  co_mat_khau: boolean;
+  sender_email: string;
+  sender_name: string;
+  recipients: string[];
+  date_format: DateFormat;
+  start_with_windows: boolean;
+  auto_relaunch: boolean;
+  has_password: boolean;
 }
 
-export const goi = <T,>(lenh: string, args?: Record<string, unknown>) => invoke<T>(lenh, args);
+export const call = <T,>(command: string, args?: Record<string, unknown>) => invoke<T>(command, args);
 
-/** Gọi `tai` ngay và mỗi khi dữ liệu thay đổi hoặc cửa sổ được mở lại. */
-export function useTuTai(tai: () => void) {
+/** Calls `reload` now and whenever the data changes or the window regains focus. */
+export function useAutoReload(reload: () => void) {
   useEffect(() => {
-    tai();
-    const bo = listen("du-lieu-doi", tai);
-    window.addEventListener("focus", tai);
+    reload();
+    const unlisten = listen("data-changed", reload);
+    window.addEventListener("focus", reload);
     return () => {
-      bo.then((f) => f());
-      window.removeEventListener("focus", tai);
+      unlisten.then((f) => f());
+      window.removeEventListener("focus", reload);
     };
-  }, [tai]);
+  }, [reload]);
 }
 
-// ---------- Ngày ----------
+// ---------- Dates ----------
 
-export type DinhDang = "dmy" | "mdy" | "ymd";
-export const MAU_NGAY: Record<DinhDang, string> = { dmy: "ngày/tháng/năm", mdy: "tháng/ngày/năm", ymd: "năm-tháng-ngày" };
-export const DinhDangContext = createContext<DinhDang>("dmy");
-export const useDinhDang = () => useContext(DinhDangContext);
+export type DateFormat = "dmy" | "mdy" | "ymd";
+export const DATE_PATTERNS: Record<DateFormat, string> = { dmy: "ngày/tháng/năm", mdy: "tháng/ngày/năm", ymd: "năm-tháng-ngày" };
+export const DateFormatContext = createContext<DateFormat>("dmy");
+export const useDateFormat = () => useContext(DateFormatContext);
 
-const hai = (n: number) => String(n).padStart(2, "0");
-export const isoNgay = (d: Date) => `${d.getFullYear()}-${hai(d.getMonth() + 1)}-${hai(d.getDate())}`;
-export const isoGio = (d: Date) => `${isoNgay(d)}T${hai(d.getHours())}:${hai(d.getMinutes())}`;
-export const homNay = () => isoNgay(new Date());
+const pad2 = (n: number) => String(n).padStart(2, "0");
+export const isoDate = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+export const isoDateTime = (d: Date) => `${isoDate(d)}T${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+export const todayIso = () => isoDate(new Date());
 
-export function congNgay(iso: string, n: number) {
+export function addDays(iso: string, n: number) {
   const [y, m, d] = iso.split("-").map(Number);
-  return isoNgay(new Date(y, m - 1, d + n));
+  return isoDate(new Date(y, m - 1, d + n));
 }
 
-export function hienNgay(iso: string | null, k: DinhDang) {
+export function formatDate(iso: string | null, k: DateFormat) {
   if (!iso) return "";
   const [y, m, d] = iso.split("-");
   if (k === "ymd") return iso;
   return k === "mdy" ? `${+m}/${+d}/${y}` : `${d}/${m}/${y}`;
 }
 
-export function ngayChu(iso: string) {
+export function longDate(iso: string) {
   const [y, m, d] = iso.split("-").map(Number);
   return `ngày ${d} tháng ${m} năm ${y}`;
 }
 
-/** null nếu chuỗi không phải ngày hợp lệ. */
-export function docNgay(s: string, k: DinhDang): string | null {
+/** null if the string is not a valid date. */
+export function parseDate(s: string, k: DateFormat): string | null {
   const p = s.trim().match(k === "ymd" ? /^(\d{4})[/\-.](\d{1,2})[/\-.](\d{1,2})$/ : /^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{4})$/);
   if (!p) return null;
   const [a, b, c] = [+p[1], +p[2], +p[3]];
   const [y, m, d] = k === "ymd" ? [a, b, c] : k === "mdy" ? [c, a, b] : [c, b, a];
   const t = new Date(y, m - 1, d);
-  return y >= 1990 && y < 2200 && t.getMonth() === m - 1 && t.getDate() === d ? isoNgay(t) : null;
+  return y >= 1990 && y < 2200 && t.getMonth() === m - 1 && t.getDate() === d ? isoDate(t) : null;
 }
 
-export const nhacMoi = (thoi_diem: string): Nhac => ({
-  id: 0, thoi_diem, mail_tt: "", mail_loi: null, dialog_tt: "",
+export const newReminder = (remind_at: string): Reminder => ({
+  id: 0, remind_at, mail_status: "", mail_error: null, dialog_status: "",
 });
-const lichTruoc = (hetHan: string, soNgay: number[]) => soNgay.map((n) => nhacMoi(`${congNgay(hetHan, -n)}T09:00`));
-/** Khớp với `lich_mac_dinh` trong db.rs. */
-const NGAY_NHAC = [12, 11, 10];
-export const cachNgay = (tu: string, den: string) => Math.round((Date.parse(den) - Date.parse(tu)) / 864e5);
-/** Chữ báo sắp hết hạn trong danh sách và form, bắt đầu cùng lần nhắc mặc định đầu tiên. */
-export function canhBaoHan(hetHan: string) {
-  const n = cachNgay(homNay(), hetHan);
-  return n >= 0 && n <= Math.max(...NGAY_NHAC) ? (n ? `Còn ${n} ngày` : "Hôm nay") : "";
+const remindersBefore = (expiry: string, daysBefore: number[]) => daysBefore.map((n) => newReminder(`${addDays(expiry, -n)}T09:00`));
+/** Keep in sync with `default_reminders` in db.rs. */
+const DEFAULT_DAYS = [12, 11, 10];
+export const daysBetween = (from: string, to: string) => Math.round((Date.parse(to) - Date.parse(from)) / 864e5);
+/** Near-expiry label in the list and form, starting with the first default reminder. */
+export function expiryWarning(expiry: string) {
+  const n = daysBetween(todayIso(), expiry);
+  return n >= 0 && n <= Math.max(...DEFAULT_DAYS) ? (n ? `Còn ${n} ngày` : "Hôm nay") : "";
 }
-export const lichMacDinh = (hetHan: string) => lichTruoc(hetHan, NGAY_NHAC);
-/** Mặc định của bản cũ, thư đã lưu trước đây còn dùng. */
-const lichMacDinhCu = (hetHan: string) => lichTruoc(hetHan, [3, 1, 0]);
+export const defaultReminders = (expiry: string) => remindersBefore(expiry, DEFAULT_DAYS);
+/** Defaults of old releases, still used by guarantees saved back then. */
+const legacyDefaultReminders = (expiry: string) => remindersBefore(expiry, [3, 1, 0]);
 
-/** Lịch đang đúng một kiểu mặc định của hạn cũ thì trả về lịch cùng kiểu cho hạn mới, không thì null. */
-export function doiLichTheoHan(lich: Nhac[], hanCu: string, hanMoi: string) {
-  const khoa = (ds: Nhac[]) => ds.map((n) => n.thoi_diem).sort().join();
-  const kieu = [lichMacDinh, lichMacDinhCu].find((f) => khoa(f(hanCu)) === khoa(lich));
-  return kieu ? kieu(hanMoi) : null;
+/** If the reminders exactly match a default for the old expiry, returns the same default for the new one, otherwise null. */
+export function shiftReminders(reminders: Reminder[], oldExpiry: string, newExpiry: string) {
+  const key = (list: Reminder[]) => list.map((n) => n.remind_at).sort().join();
+  const preset = [defaultReminders, legacyDefaultReminders].find((f) => key(f(oldExpiry)) === key(reminders));
+  return preset ? preset(newExpiry) : null;
 }
 
-export const conBaoNhieu = (n: number) =>
+export const daysLeftText = (n: number) =>
   n === 0 ? "Hết hạn hôm nay" : n > 0 ? `Còn ${n} ngày là hết hạn` : `Đã quá hạn ${-n} ngày`;
 
-// ---------- Số ----------
+// ---------- Numbers ----------
 
-/** Thiếu thông tin nào trong số này thì chưa gửi được email nhắc. */
-export const thieuEmail = (h: CauHinh | null) => !!h && (!h.email_gui || !h.co_mat_khau || !h.email_nhan.length);
+/** Reminder emails cannot be sent while any of these is missing. */
+export const isEmailIncomplete = (h: Settings | null) => !!h && (!h.sender_email || !h.has_password || !h.recipients.length);
 
-export const hienSo = (n: number) => n.toLocaleString("en-US");
-export const hienTyLe = (n: number) =>
+export const formatNumber = (n: number) => n.toLocaleString("en-US");
+export const formatRate = (n: number) =>
   `${n.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 3 })}%`;
-export const kyQuy = (b: Pick<BaoLanh, "gia_tri" | "ty_le_ky_quy">) =>
-  Math.round((b.gia_tri * b.ty_le_ky_quy) / 100);
+export const depositOf = (b: Pick<Guarantee, "amount" | "deposit_rate">) =>
+  Math.round((b.amount * b.deposit_rate) / 100);
 
-export const laEmail = (s: string) => /^[a-z0-9_%+-]+(\.[a-z0-9_%+-]+)*@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(s);
+export const isEmail = (s: string) => /^[a-z0-9_%+-]+(\.[a-z0-9_%+-]+)*@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(s);

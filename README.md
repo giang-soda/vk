@@ -15,13 +15,13 @@ Tauri 2 (Rust), React, SQLite.
 
 ## Quy tắc nhắc
 
-- Lịch được quét mỗi 30 giây (`src-tauri/src/lich.rs`). Máy tắt lúc đến giờ thì nhắc ngay khi app chạy lại.
+- Lịch được quét mỗi 30 giây (`src-tauri/src/scheduler.rs`). Máy tắt lúc đến giờ thì nhắc ngay khi app chạy lại.
 - Nhiều lần nhắc của cùng một thư bị lỡ thì chỉ nhắc lần mới nhất, với số ngày còn lại tính theo hôm nay.
 - Mốc đã qua ngay lúc lưu bản ghi thì bỏ qua.
 - Email và cửa sổ nhắc có trạng thái riêng. Email lỗi được gửi lại sau 1, 5, 15, 30 phút, rồi mỗi giờ, tối đa khoảng 7 ngày app chạy (đếm theo số lần thử, thời gian tắt máy không tính).
-- Cột "Ngày nhắc gia hạn" là ngày của lần nhắc sắp tới trong lịch nhắc. Khi nhập Excel, cột này thành một lần nhắc lúc 9h.
+- Cột "Ngày nhắc gia hạn" là ngày giờ của lần nhắc sắp tới trong lịch nhắc. Trong file Excel, cột này chứa một lần nhắc; các lần còn lại nằm ở cột "Lịch nhắc thêm", cách nhau bằng dấu `;`. Chỉ có ngày thì nhắc lúc 9h.
 - Xóa là chuyển sang bảng `luu_tru` và ngừng nhắc. Giữ 30 ngày để khôi phục, sau đó tự xóa hẳn. Mốc nhắc trôi qua trong lúc đã xóa thì khôi phục không nhắc bù.
-- Trang Danh mục quản lý giá trị được chọn trong form (`src-tauri/src/danh_muc.rs`). Giá trị đang có thư dùng, kể cả thư đã xóa, thì không xóa được. Nhập Excel có giá trị mới thì báo trước rồi thêm vào danh mục. Thư chỉ giữ id của giá trị (bảng `thu_gia_tri`), nên đổi tên không phải sửa từng thư.
+- Trang Danh mục quản lý giá trị được chọn trong form (`src-tauri/src/category.rs`). Giá trị đang có thư dùng, kể cả thư đã xóa, thì không xóa được. Nhập Excel có giá trị mới thì báo trước rồi thêm vào danh mục. Thư chỉ giữ id của giá trị (bảng `thu_gia_tri`), nên đổi tên không phải sửa từng thư.
 - HĐ hết hạn là HĐ có ngày hết hạn trước hôm nay; đúng ngày hết hạn vẫn tính là còn hạn.
 
 ## Ra phiên bản mới
@@ -34,9 +34,9 @@ Bộ cài luôn ghi đè bản cũ, không hỏi gỡ. Mẫu bộ cài là `src-
 
 ## Đổi cấu trúc dữ liệu
 
-Phiên bản cấu trúc nằm trong `PRAGMA user_version` của file dữ liệu. Muốn đổi cấu trúc thì tăng `PHIEN_BAN` và thêm một bước vào `nang_cap` (`src-tauri/src/db.rs`). Mỗi file chỉ chạy mỗi bước một lần, ở lần mở app đầu tiên sau khi cập nhật, và được sao lưu trước đó. Bản app cũ không mở được file đã nâng cấp; muốn quay lại thì dùng bản sao.
+Phiên bản cấu trúc nằm trong `PRAGMA user_version` của file dữ liệu. Muốn đổi cấu trúc thì tăng `SCHEMA_VERSION` và thêm một bước vào `migrate` (`src-tauri/src/db.rs`). Mỗi file chỉ chạy mỗi bước một lần, ở lần mở app đầu tiên sau khi cập nhật, và được sao lưu trước đó. Bản app cũ không mở được file đã nâng cấp; muốn quay lại thì dùng bản sao.
 
-Thêm danh mục mới không cần đổi cấu trúc: thêm một mục vào `TRUONG` (`src-tauri/src/danh_muc.rs`), rồi thêm ô `ODanhMuc` trong form và cột trong danh sách.
+Thêm danh mục mới không cần đổi cấu trúc: thêm một mục vào `FIELDS` (`src-tauri/src/category.rs`), rồi thêm ô `CategoryInput` trong form và cột trong danh sách.
 
 ## Phát triển
 
